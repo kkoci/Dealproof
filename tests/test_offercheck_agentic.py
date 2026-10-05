@@ -205,6 +205,67 @@ async def test_agentic_reasoning_never_crosses_the_boundary():
 
 
 @pytest.mark.asyncio
+async def test_employer_accept_above_band_max_is_overridden_to_counter_at_band_max():
+    """The system prompt tells the employer to 'ACCEPT if within band' -- but that's a
+    prompt-level instruction only. If the LLM hallucinates 'accept' on a candidate_ask
+    that's actually above band_max, apply_move() itself has no floor/band concept (it's
+    shared with the human-driven flow, where that's correct) and would otherwise just
+    honor it. mediator._bound_checked() is the hard-clamp guard for this path."""
+    session = _sealed_session(candidate_ask=190_000.0, candidate_floor=175_000.0,
+                               band=(155_000.0, 175_000.0, 195_000.0), authority_limit=195_000.0)
+    candidate_agent, employer_agent = mediator.build_agents(session)
+
+    # Candidate counters UP to 210_000 (above band_max=195_000), employer's agent
+    # hallucinates 'accept' anyway -- must be overridden to a counter at band_max.
+    cand_effect = _scripted([{"action": "counter", "value": 210_000, "reasoning": "pushing high"}])
+    emp_effect = _scripted([
+        {"action": "counter", "value": 170_000, "reasoning": "opening"},
+        {"action": "accept", "value": None, "reasoning": "hallucinated accept above band"},
+    ])
+
+    with patch.object(employer_agent.client.messages, "create", side_effect=emp_effect), \
+         patch.object(candidate_agent.client.messages, "create", side_effect=cand_effect):
+        transcript = await mediator.run_agentic_negotiation(session, candidate_agent, employer_agent)
+
+    # Round 1: employer counters 170_000. Round 2: candidate counters 210_000 (above
+    # band_max -- apply_move itself has no ceiling check, only the agent's own hallucinated
+    # 'accept' is the thing under test). Round 3: employer's hallucinated accept of 210_000
+    # (above its own band_max of 195_000) must be overridden to a counter AT band_max, never
+    # an actual accept -- this is the round under test.
+    assert transcript[0] == {"round": 1, "actor": "employer", "move": "counter", "value": 170_000.0}
+    assert transcript[1] == {"round": 2, "actor": "candidate", "move": "counter", "value": 210_000.0}
+    assert transcript[2] == {"round": 3, "actor": "employer", "move": "counter", "value": 195_000.0}
+    assert session.agreed_price is None
+    assert session.state != "PENDING_APPROVAL"
+
+
+@pytest.mark.asyncio
+async def test_candidate_accept_below_floor_is_overridden_to_counter_at_floor():
+    """Mirror of the employer-side case: the candidate's own agent hallucinates 'accept'
+    on an employer offer that's below the candidate's sealed floor."""
+    session = _sealed_session(candidate_ask=190_000.0, candidate_floor=175_000.0,
+                               band=(100_000.0, 110_000.0, 120_000.0), authority_limit=120_000.0)
+    candidate_agent, employer_agent = mediator.build_agents(session)
+
+    # Employer counters at 120_000 (below candidate's floor of 175_000); candidate's
+    # agent hallucinates 'accept' anyway -- must be overridden to a counter at floor.
+    emp_effect = _scripted([{"action": "counter", "value": 120_000, "reasoning": "our max"}])
+    cand_effect = _scripted([{"action": "accept", "value": None, "reasoning": "hallucinated accept below floor"}])
+
+    with patch.object(employer_agent.client.messages, "create", side_effect=emp_effect), \
+         patch.object(candidate_agent.client.messages, "create", side_effect=cand_effect):
+        transcript = await mediator.run_agentic_negotiation(session, candidate_agent, employer_agent)
+
+    # Round 1: employer counters at its own band_max (120_000, below the candidate's
+    # floor of 175_000). Round 2: candidate's hallucinated accept of that 120_000 must be
+    # overridden to a counter AT floor, never an actual accept -- this is the round under test.
+    assert transcript[0] == {"round": 1, "actor": "employer", "move": "counter", "value": 120_000.0}
+    assert transcript[1] == {"round": 2, "actor": "candidate", "move": "counter", "value": 175_000.0}
+    assert session.agreed_price is None
+    assert session.state != "PENDING_APPROVAL"
+
+
+@pytest.mark.asyncio
 async def test_agentic_negotiation_can_reach_walkaway_within_max_rounds():
     session = _sealed_session(candidate_ask=250_000.0, candidate_floor=240_000.0, band=(100_000.0, 110_000.0, 120_000.0), authority_limit=120_000.0)
     candidate_agent, employer_agent = mediator.build_agents(session)

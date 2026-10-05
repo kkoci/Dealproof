@@ -20,6 +20,12 @@ This "mediator" runs in the same FastAPI process as everything else in this
 vertical — the same "the whole process already runs inside the TDX CVM in
 production" reasoning documented in CLAUDE.md for Phase 2 attestation
 applies here too. There is no separate enclave process to move this into.
+
+`_bound_checked()` closes a gap found in this module specifically: an
+'accept' decision was honored unconditionally, with no check that the price
+being accepted actually respects the accepting side's own sealed floor/band
+— unlike 'counter', which CandidateAgent/EmployerAgent already hard-clamp in
+code regardless of what the LLM returns. See that function's own docstring.
 """
 import logging
 
@@ -42,6 +48,49 @@ def _own_entry(role: str, decision: dict) -> dict:
 def _crossing_entry(role: str, decision: dict) -> dict:
     """What actually crosses the boundary: action + value. Never reasoning."""
     return {"role": role, "content": {"action": decision["action"], "value": decision["value"]}}
+
+
+def _bound_checked(actor: str, decision: dict, session: Session,
+                    candidate_agent: CandidateAgent, employer_agent: EmployerAgent) -> dict:
+    """
+    Hard bound check for 'accept' -- the one move CandidateAgent/EmployerAgent's
+    own hard clamp (see those classes' _parse_response) never covered. Both
+    classes already guarantee a 'counter' value can't cross the sealed
+    floor/band regardless of what the LLM returns ("the prompt asks nicely,
+    this guarantees it") -- but negotiation.apply_move() has no notion of
+    floor/band at all (it's a generic state machine shared with the
+    human-driven flow, where a human freely accepting any price is correct,
+    intentional behavior, not a gap). So an agent that hallucinates 'accept'
+    on a price that actually violates its own sealed bound was previously
+    honored unconditionally: apply_move() just sets agreed_price to whatever
+    the counterparty's current value is, with no check against the accepting
+    side's floor/band.
+
+    Mirrors the agents' own clamp-to-boundary behavior rather than raising:
+    an out-of-bounds 'accept' is overridden to a 'counter' at the boundary
+    value, so the agent's own history/transcript reflect what actually
+    happened (a correction, not a phantom accept) -- applied BEFORE the
+    decision is used to build history entries or passed to apply_move().
+    """
+    if decision["action"] != "accept":
+        return decision
+    if actor == "employer":
+        price = session.candidate_ask
+        if price > employer_agent.band_max:
+            logger.warning(
+                f"session {session.id}: employer agent tried to accept {price} above its own "
+                f"band_max {employer_agent.band_max} -- overriding to counter at band_max"
+            )
+            return {"action": "counter", "value": employer_agent.band_max, "reasoning": decision.get("reasoning", "")}
+    else:
+        price = session.employer_current_offer
+        if price < candidate_agent.floor:
+            logger.warning(
+                f"session {session.id}: candidate agent tried to accept {price} below its own "
+                f"floor {candidate_agent.floor} -- overriding to counter at floor"
+            )
+            return {"action": "counter", "value": candidate_agent.floor, "reasoning": decision.get("reasoning", "")}
+    return decision
 
 
 def build_agents(session: Session) -> tuple[CandidateAgent, EmployerAgent]:
@@ -113,12 +162,14 @@ async def run_agentic_negotiation(session: Session, candidate_agent: CandidateAg
 
         if turn == "employer":
             decision = await employer_agent.decide(session.candidate_ask, employer_history)
+            decision = _bound_checked("employer", decision, session, candidate_agent, employer_agent)
             employer_history.append(_own_entry("employer", decision))
             candidate_history.append(_crossing_entry("employer", decision))
             negotiation.apply_move(session, actor="employer", move=decision["action"], value=decision.get("value"))
             actor = "employer"
         else:
             decision = await candidate_agent.decide(session.employer_current_offer, candidate_history)
+            decision = _bound_checked("candidate", decision, session, candidate_agent, employer_agent)
             candidate_history.append(_own_entry("candidate", decision))
             employer_history.append(_crossing_entry("candidate", decision))
             negotiation.apply_move(session, actor="candidate", move=decision["action"], value=decision.get("value"))
