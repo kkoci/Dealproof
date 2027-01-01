@@ -416,7 +416,9 @@ async def _negotiate_deal(deal_id: str, payload: DealCreate) -> DealResult:
         _has_memory_context = bool(memory_context_hash)
         if (_has_memory or _has_picreds or _has_audit or _has_memory_context) and result.final_price is not None:
             try:
-                from app.tee.attestation import sign_result as _sign_result
+                # Uses the module-level sign_result (same function as before) rather
+                # than a local re-import, so it is patchable as app.api.routes.sign_result
+                # like every other route dependency.
                 sign_payload: dict = {"final_price": result.final_price, "terms": result.terms or {}}
                 if data_hash_for_attestation:
                     sign_payload["data_hash"] = data_hash_for_attestation
@@ -438,7 +440,7 @@ async def _negotiate_deal(deal_id: str, payload: DealCreate) -> DealResult:
                     sign_payload["memory_write_hash"] = memory_write_hash
                 if quality_hash:
                     sign_payload["quality_hash"] = quality_hash
-                result.attestation = await _sign_result(sign_payload)
+                result.attestation = await sign_result(sign_payload)
                 logger.info(f"Deal {deal_id}: re-attested with full evidence chain")
             except Exception as exc:
                 logger.warning(f"Deal {deal_id}: evidence chain re-attestation failed (non-fatal) — {exc}")

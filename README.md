@@ -245,7 +245,7 @@ pip install -r requirements.txt
 pytest tests/ -v
 ```
 
-145 tests pass, 2 skipped (live integration tests); 3 e2e tests currently fail on `main` as well (re-attestation returns a `sim_quote` instead of the mocked quote) — run with `pytest`, no Docker or tappd required. Every external call (Claude API, tappd, SQLite, memory sidecar) is either mocked or redirected to a temp file.
+168 tests pass, 2 skipped (live integration tests) — run with `pytest`, no Docker or tappd required. Every external call (Claude API, tappd, SQLite, memory sidecar) is either mocked or redirected to a temp file. `tests/conftest.py` enforces this for the Claude API: any request to `api.anthropic.com` is blocked and fails the test that made it, so a missing mock can't silently turn into a live (billed, non-deterministic) call.
 
 ```
 tests/test_agents.py          3 tests  — BuyerAgent + SellerAgent unit tests
@@ -257,10 +257,10 @@ tests/test_memory.py          4 tests  — Contexto memory client: add, search, 
 tests/test_picreds.py        11 tests  — πCreds: deterministic constraint checks (5 pure) + auditor + credentials + failure
 tests/test_e2e.py            13 tests  — Full HTTP stack end-to-end (TestClient + mocks)
 tests/test_contract.py        8 tests  — Phase 4 escrow: on-chain create/complete/refund
-tests/test_price_limits.py   32 tests  — Hard price gate before every sign_result (buyer accept / seller accept / arbitration) + πCreds final-price check
+tests/test_price_limits.py   53 tests  — Hard price gate before every sign_result (buyer accept / seller accept / arbitration), arbitrator invalid-price handling, non-leaking failure_reason, πCreds final-price check
 ```
 
-**Price-limit guarantee:** no deal is ever attested unless `floor_price <= final_price <= buyer_budget` and the price is a finite number. Otherwise `agreed: false`, `attestation: null`, and `failure_reason` explains why.
+**Price-limit guarantee:** no deal is ever attested unless `floor_price <= final_price <= buyer_budget` and the price is a finite number. Otherwise `agreed: false`, `attestation: null`, and a single generic `failure_reason` that never reveals the budget, the floor, the refused price, or which side's limit failed (the specific violation is logged server-side only). The arbitrator returns no settlement when the LLM's price is missing, non-numeric, NaN or infinite; finite prices are still clamped to `[floor_price, buyer_budget]`.
 
 **Resilience guarantees tested explicitly:**
 - Memory sidecar down → deal proceeds, `memory_attested: false`

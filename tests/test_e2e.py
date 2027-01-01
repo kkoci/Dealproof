@@ -120,7 +120,12 @@ def mock_memory_sidecar():
          patch("app.api.routes.add_memories", new_callable=AsyncMock, return_value={"stored": 0, "ids": []}), \
          patch("app.api.routes.get_memory_hash", new_callable=AsyncMock, return_value={"hash": "", "count": 0}), \
          patch("app.api.routes.audit_agent_policy", new_callable=AsyncMock, side_effect=Exception("mock: no picreds")), \
-         patch("app.api.routes.audit_deal_conduct", new_callable=AsyncMock, side_effect=Exception("mock: no picreds")):
+         patch("app.api.routes.audit_deal_conduct", new_callable=AsyncMock, side_effect=Exception("mock: no picreds")), \
+         patch("app.api.routes.AuditorAgent.audit", new_callable=AsyncMock, return_value=None):
+        # AuditorAgent was previously un-mocked: with an ANTHROPIC_API_KEY in .env it made
+        # a live Claude call, produced an audit_credential_hash, and triggered the Step A
+        # re-attestation through the real (simulated) sign_result → "sim_quote:..." instead
+        # of the mocked deal quote. Tests that want the re-attest path opt in explicitly.
         yield
 
 
@@ -439,3 +444,37 @@ def test_e2e_attest_endpoint_is_deterministic(client):
     r2 = client.get("/api/attest")
     assert r1.json()["quote"] == r2.json()["quote"]
     assert r1.json()["mrenclave"] == r2.json()["mrenclave"]
+
+
+def test_e2e_reattestation_when_auditor_produces_report(client):
+    """
+    Step A: when the Auditor produces a report, the route re-attests with the
+    full evidence chain, and that quote replaces the negotiation quote. This is
+    the path the older tests were hitting by accident via a live Claude call.
+    """
+    from app.agents.auditor import AuditReport
+
+    data_hash = "b" * 64
+    payload = {**BASE_PAYLOAD, "data_hash": data_hash}
+    report = AuditReport(
+        genuine_negotiation=True, round_count=1, final_price=750.0,
+        summary="ok", credential_hash="f" * 64,
+    )
+
+    with patch("app.agents.negotiation.sign_result", new_callable=AsyncMock, return_value="deal-quote"), \
+         patch("app.api.routes.sign_result", new_callable=AsyncMock, return_value="evidence-chain-quote") as mock_reattest, \
+         patch("app.api.routes.AuditorAgent.audit", new_callable=AsyncMock, return_value=report), \
+         patch("app.agents.buyer.BuyerAgent.evaluate_offer", new_callable=AsyncMock) as mock_buyer, \
+         patch("app.agents.seller.SellerAgent.make_offer", new_callable=AsyncMock) as mock_seller:
+        mock_seller.return_value = _agent_response("offer", 750.0)
+        mock_buyer.return_value = _agent_response("accept", 750.0)
+        response = client.post("/api/deals/run", json=payload)
+
+    body = response.json()
+    assert body["agreed"] is True
+    assert body["attestation"] == "evidence-chain-quote"
+    assert body["audit_report"]["credential_hash"] == "f" * 64
+    mock_reattest.assert_awaited_once()
+    signed = mock_reattest.call_args.args[0]
+    assert signed["final_price"] == 750.0
+    assert signed["audit_credential_hash"] == "f" * 64

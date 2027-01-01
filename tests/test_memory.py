@@ -135,6 +135,9 @@ async def test_memory_failure_does_not_block_deal():
             with _patch("app.api.routes.search_memories", side_effect=httpx.ConnectError("sidecar down")), \
                  _patch("app.api.routes.add_memories", side_effect=httpx.ConnectError("sidecar down")), \
                  _patch("app.api.routes.get_memory_hash", side_effect=httpx.ConnectError("sidecar down")), \
+                 _patch("app.api.routes.audit_agent_policy", side_effect=Exception("mock: no picreds")), \
+                 _patch("app.api.routes.audit_deal_conduct", side_effect=Exception("mock: no picreds")), \
+                 _patch("app.api.routes.AuditorAgent.audit", new_callable=_AM, return_value=None), \
                  _patch("app.agents.negotiation.sign_result", new_callable=_AM, return_value="deal-quote"), \
                  _patch("app.agents.buyer.BuyerAgent.evaluate_offer", new_callable=_AM, return_value=agent_response("accept", 800.0)), \
                  _patch("app.agents.seller.SellerAgent.make_offer", new_callable=_AM, return_value=agent_response("offer", 800.0)):

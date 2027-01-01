@@ -49,6 +49,16 @@ class NegotiationResult:
     failure_reason: str | None = None  # set when a deal was refused (e.g. price outside limits)
 
 
+# Single client-facing message for every refused signing path. It must never
+# reveal the sealed buyer_budget / floor_price, the refused price, or which
+# side's limit failed (buyer accept vs seller accept vs arbitration would each
+# hint at that). The specific violation is logged server-side only.
+PRICE_LIMIT_FAILURE_REASON = (
+    "Deal refused: the agreed price did not satisfy the deal constraints. "
+    "No attestation was issued."
+)
+
+
 def _limit_failure(
     price, buyer: BuyerAgent, seller: SellerAgent, path: str, transcript: list[NegotiationRound]
 ) -> NegotiationResult | None:
@@ -63,9 +73,11 @@ def _limit_failure(
     violation = price_limit_violation(price, buyer.budget, seller.floor_price)
     if violation is None:
         return None
-    reason = f"{path} refused: {violation}"
-    logger.warning(f"{reason} — not signing")
-    return NegotiationResult(agreed=False, transcript=transcript, failure_reason=reason)
+    # Detail (sealed limits, path) stays in server logs only.
+    logger.warning(f"{path} refused: {violation} — not signing")
+    return NegotiationResult(
+        agreed=False, transcript=transcript, failure_reason=PRICE_LIMIT_FAILURE_REASON
+    )
 
 
 def _normalise_action(response: dict, valid: set[str], default: str) -> dict:

@@ -10,6 +10,7 @@ import logging
 import anthropic
 from dataclasses import dataclass
 from app.config import settings
+from app.picreds.constraints import is_finite_number
 
 logger = logging.getLogger(__name__)
 
@@ -69,9 +70,19 @@ class ArbitratorAgent:
                 start = raw.find("{")
                 data, _ = json.JSONDecoder().raw_decode(raw, start)
 
-            price = float(data.get("price", (buyer_budget + floor_price) / 2))
-            # Clamp within [floor_price, buyer_budget] — code enforces this regardless of LLM output
-            price = max(floor_price, min(buyer_budget, price))
+            raw_price = data.get("price")
+            # A missing, non-numeric, NaN or infinite price means the arbitrator
+            # produced no usable settlement. Do NOT clamp it: max/min with NaN
+            # silently yields buyer_budget, i.e. the buyer pays the maximum on
+            # garbage output. Return None so the deal stays unagreed.
+            if not is_finite_number(raw_price):
+                logger.warning(
+                    f"ArbitratorAgent: invalid proposed price {raw_price!r} — no settlement"
+                )
+                return None
+            # Clamp finite prices within [floor_price, buyer_budget] — code enforces
+            # this regardless of LLM output
+            price = max(float(floor_price), min(float(buyer_budget), float(raw_price)))
 
             return ArbitrationResult(
                 proposed_price=price,
