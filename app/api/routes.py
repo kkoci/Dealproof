@@ -471,6 +471,7 @@ async def _negotiate_deal(deal_id: str, payload: DealCreate) -> DealResult:
         agreed=result.agreed,
         final_price=result.final_price,
         terms=result.terms,
+        failure_reason=getattr(result, "failure_reason", None),
         attestation=result.attestation,
         data_verification_attestation=(
             verification_result.attestation if verification_result else None

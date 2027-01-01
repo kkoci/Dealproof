@@ -75,12 +75,13 @@ async def test_audit_deal_conduct_ok():
     assert result["seller_floor_respected"] is True
     assert result["no_sudden_capitulation"] is True
     assert result["convergence_pattern_valid"] is True
+    assert result["final_price_within_limits"] is True
     # LLM-sourced fields
     assert result["no_collusion_detected"] is True
     assert result["genuine_negotiation"] is True
     # Hard findings are present
     assert isinstance(result["hard_constraint_findings"], list)
-    assert len(result["hard_constraint_findings"]) == 4
+    assert len(result["hard_constraint_findings"]) == 5  # 4 per-offer + final closing price
 
 
 # ---------------------------------------------------------------------------

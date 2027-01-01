@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 
 from app.agents.buyer import BuyerAgent
 from app.agents.seller import SellerAgent
+from app.picreds.constraints import price_limit_violation
 from app.tee.attestation import sign_result
 
 if TYPE_CHECKING:
@@ -45,6 +46,26 @@ class NegotiationResult:
     attestation: str | None = None  # TDX quote from tappd (Phase 2+); includes data_hash when Phase 3 proof present
     transcript: list[NegotiationRound] = field(default_factory=list)
     arbitrated: bool = False  # True when ArbitratorAgent resolved a deadlock
+    failure_reason: str | None = None  # set when a deal was refused (e.g. price outside limits)
+
+
+def _limit_failure(
+    price, buyer: BuyerAgent, seller: SellerAgent, path: str, transcript: list[NegotiationRound]
+) -> NegotiationResult | None:
+    """
+    Hard gate run before EVERY sign_result() call.
+
+    Returns None when floor_price <= price <= buyer_budget and price is a finite
+    number. Otherwise returns an agreed=False result with no attestation — the
+    TEE must never sign a deal that breaks either side's limits, regardless of
+    what the LLM agents claimed.
+    """
+    violation = price_limit_violation(price, buyer.budget, seller.floor_price)
+    if violation is None:
+        return None
+    reason = f"{path} refused: {violation}"
+    logger.warning(f"{reason} — not signing")
+    return NegotiationResult(agreed=False, transcript=transcript, failure_reason=reason)
 
 
 def _normalise_action(response: dict, valid: set[str], default: str) -> dict:
@@ -124,6 +145,9 @@ async def run_negotiation(
         if buyer_response["action"] == "accept":
             agreed_price = seller_offer["price"]
             agreed_terms = seller_offer.get("terms", {})
+            refused = _limit_failure(agreed_price, buyer, seller, "Buyer accept", transcript)
+            if refused:
+                return refused
             logger.info(f"Deal agreed at {agreed_price} — requesting TEE attestation")
             attestation = await sign_result(
                 _build_sign_payload(agreed_price, agreed_terms, data_hash),
@@ -131,7 +155,7 @@ async def run_negotiation(
             )
             return NegotiationResult(
                 agreed=True,
-                final_price=agreed_price,
+                final_price=float(agreed_price),
                 terms=agreed_terms,
                 attestation=attestation,
                 transcript=transcript,
@@ -170,6 +194,9 @@ async def run_negotiation(
         if seller_eval["action"] == "accept":
             agreed_price = buyer_response["price"]
             agreed_terms = buyer_response.get("terms", {})
+            refused = _limit_failure(agreed_price, buyer, seller, "Seller accept", transcript)
+            if refused:
+                return refused
             logger.info(
                 f"Seller accepted buyer counter at {agreed_price} — requesting TEE attestation"
             )
@@ -179,7 +206,7 @@ async def run_negotiation(
             )
             return NegotiationResult(
                 agreed=True,
-                final_price=agreed_price,
+                final_price=float(agreed_price),
                 terms=agreed_terms,
                 attestation=attestation,
                 transcript=transcript,
@@ -195,6 +222,11 @@ async def run_negotiation(
         ]
         arbitration = await arbitrator.arbitrate(transcript_data, buyer.budget, seller.floor_price)
         if arbitration is not None:
+            refused = _limit_failure(
+                arbitration.proposed_price, buyer, seller, "Arbitration", transcript
+            )
+            if refused:
+                return refused
             logger.info(f"Arbitrated settlement at {arbitration.proposed_price} — requesting TEE attestation")
             attestation = await sign_result(
                 _build_sign_payload(arbitration.proposed_price, {}, data_hash),
@@ -202,7 +234,7 @@ async def run_negotiation(
             )
             return NegotiationResult(
                 agreed=True,
-                final_price=arbitration.proposed_price,
+                final_price=float(arbitration.proposed_price),
                 terms={},
                 attestation=attestation,
                 transcript=transcript,
@@ -224,7 +256,7 @@ def _build_sign_payload(price: float, terms: dict, data_hash: str | None) -> dic
     The combined payload means a single TDX quote covers both the negotiated
     outcome and the dataset provenance reference.
     """
-    payload: dict = {"final_price": price, "terms": terms}
+    payload: dict = {"final_price": float(price), "terms": terms}
     if data_hash is not None:
         payload["data_hash"] = data_hash
         payload["data_verified"] = True

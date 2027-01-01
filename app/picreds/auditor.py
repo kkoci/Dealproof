@@ -95,7 +95,9 @@ async def audit_deal_conduct(
     final_price: float,
 ) -> dict:
     # Step 1: deterministic constraint checks (authoritative)
-    constraint_results = run_all_checks(transcript, buyer_budget, floor_price)
+    constraint_results = run_all_checks(
+        transcript, buyer_budget, floor_price, final_price=final_price
+    )
     any_hard_failure = not all(r.passed for r in constraint_results.values())
 
     # Step 2: format hard findings for LLM context
@@ -125,6 +127,7 @@ async def audit_deal_conduct(
         "seller_floor_respected":  constraint_results["seller_floor"].passed,
         "no_sudden_capitulation":  constraint_results["capitulation"].passed,
         "convergence_pattern_valid": constraint_results["convergence"].passed,
+        "final_price_within_limits": constraint_results["final_price"].passed,
         "no_collusion_detected":   llm.get("no_collusion_detected", True),
         # Code override: genuine_negotiation is False if any hard check failed,
         # regardless of what the LLM returned.

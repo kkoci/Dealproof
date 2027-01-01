@@ -245,7 +245,7 @@ pip install -r requirements.txt
 pytest tests/ -v
 ```
 
-69 tests pass, 2 skipped (live integration tests) — run with `pytest`, no Docker or tappd required. Every external call (Claude API, tappd, SQLite, memory sidecar) is either mocked or redirected to a temp file.
+145 tests pass, 2 skipped (live integration tests); 3 e2e tests currently fail on `main` as well (re-attestation returns a `sim_quote` instead of the mocked quote) — run with `pytest`, no Docker or tappd required. Every external call (Claude API, tappd, SQLite, memory sidecar) is either mocked or redirected to a temp file.
 
 ```
 tests/test_agents.py          3 tests  — BuyerAgent + SellerAgent unit tests
@@ -257,7 +257,10 @@ tests/test_memory.py          4 tests  — Contexto memory client: add, search, 
 tests/test_picreds.py        11 tests  — πCreds: deterministic constraint checks (5 pure) + auditor + credentials + failure
 tests/test_e2e.py            13 tests  — Full HTTP stack end-to-end (TestClient + mocks)
 tests/test_contract.py        8 tests  — Phase 4 escrow: on-chain create/complete/refund
+tests/test_price_limits.py   32 tests  — Hard price gate before every sign_result (buyer accept / seller accept / arbitration) + πCreds final-price check
 ```
+
+**Price-limit guarantee:** no deal is ever attested unless `floor_price <= final_price <= buyer_budget` and the price is a finite number. Otherwise `agreed: false`, `attestation: null`, and `failure_reason` explains why.
 
 **Resilience guarantees tested explicitly:**
 - Memory sidecar down → deal proceeds, `memory_attested: false`
@@ -362,6 +365,7 @@ curl -s -X POST http://localhost:8000/api/deals/run \
       "audit_result": {
         "buyer_budget_respected": true,
         "seller_floor_respected": true,
+        "final_price_within_limits": true,
         "no_collusion_detected": true,
         "genuine_negotiation": true,
         "findings": ["Buyer remained within budget. Seller held floor throughout."],

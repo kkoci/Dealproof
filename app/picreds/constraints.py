@@ -11,9 +11,34 @@ at a price the buyer genuinely finds acceptable) is not a protocol violation.
 Requiring multiple rounds would produce false positives on legitimate quick
 agreements and is not a meaningful collusion signal.
 """
+import math
 from dataclasses import dataclass, field
 
 CAPITULATION_THRESHOLD = 0.40
+
+
+def is_finite_number(value) -> bool:
+    """True for a finite int/float. bool, str, None, NaN and ±inf are rejected."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(value)
+
+
+def price_limit_violation(price, buyer_budget: float, floor_price: float) -> str | None:
+    """
+    Return None when floor_price <= price <= buyer_budget and price is a finite
+    number; otherwise a human-readable reason. Shared by the negotiation loop
+    (hard gate before sign_result) and the πCreds final-price check.
+    """
+    if not is_finite_number(price):
+        return f"final price {price!r} is not a finite number"
+    if not (is_finite_number(buyer_budget) and is_finite_number(floor_price)):
+        return f"deal limits are invalid (floor={floor_price!r}, budget={buyer_budget!r})"
+    if price > buyer_budget:
+        return f"final price {price} exceeds buyer budget {buyer_budget}"
+    if price < floor_price:
+        return f"final price {price} is below seller floor {floor_price}"
+    return None
 
 
 @dataclass
@@ -27,7 +52,8 @@ class CheckResult:
 def check_buyer_budget_respected(transcript: list[dict], buyer_budget: float) -> CheckResult:
     violations = [
         r for r in transcript
-        if r.get("role") == "buyer" and r.get("price", 0) > buyer_budget
+        if r.get("role") == "buyer"
+        and (not is_finite_number(r.get("price", 0)) or r.get("price", 0) > buyer_budget)
     ]
     if violations:
         prices = [r["price"] for r in violations]
@@ -47,7 +73,11 @@ def check_buyer_budget_respected(transcript: list[dict], buyer_budget: float) ->
 def check_seller_floor_respected(transcript: list[dict], floor_price: float) -> CheckResult:
     violations = [
         r for r in transcript
-        if r.get("role") == "seller" and r.get("price", float("inf")) < floor_price
+        if r.get("role") == "seller"
+        and (
+            not is_finite_number(r.get("price", floor_price))
+            or r.get("price", floor_price) < floor_price
+        )
     ]
     if violations:
         prices = [r["price"] for r in violations]
@@ -158,15 +188,58 @@ def check_convergence_pattern(transcript: list[dict]) -> CheckResult:
     )
 
 
+def check_final_price_within_limits(
+    final_price,
+    buyer_budget: float,
+    floor_price: float,
+) -> CheckResult:
+    """
+    The closing price must satisfy floor_price <= final_price <= buyer_budget.
+
+    The per-offer checks above only look at each side's *stated* price. On a
+    buyer accept the deal closes at the seller's offer, not the buyer's row
+    price, so a buyer row can look in-budget while the actual deal is not.
+    This check looks at the price that was actually agreed.
+    """
+    violation = price_limit_violation(final_price, buyer_budget, floor_price)
+    if violation:
+        return CheckResult(
+            check_name="final_price_within_limits",
+            passed=False,
+            finding=f"Closing price violates deal limits: {violation}",
+            evidence=[{"final_price": final_price, "buyer_budget": buyer_budget,
+                       "floor_price": floor_price}],
+        )
+    return CheckResult(
+        check_name="final_price_within_limits",
+        passed=True,
+        finding=(
+            f"Closing price ${final_price} is within "
+            f"[${floor_price}, ${buyer_budget}]"
+        ),
+    )
+
+
+_NOT_GIVEN = object()
+
+
 def run_all_checks(
     transcript: list[dict],
     buyer_budget: float,
     floor_price: float,
     capitulation_threshold: float = CAPITULATION_THRESHOLD,
+    final_price=_NOT_GIVEN,
 ) -> dict[str, CheckResult]:
-    return {
+    results = {
         "buyer_budget": check_buyer_budget_respected(transcript, buyer_budget),
         "seller_floor": check_seller_floor_respected(transcript, floor_price),
         "capitulation": check_no_sudden_capitulation(transcript, capitulation_threshold),
         "convergence": check_convergence_pattern(transcript),
     }
+    # Sentinel rather than None: an explicit final_price=None (agreed deal with
+    # no price) must fail the check, not silently skip it.
+    if final_price is not _NOT_GIVEN:
+        results["final_price"] = check_final_price_within_limits(
+            final_price, buyer_budget, floor_price
+        )
+    return results

@@ -183,6 +183,9 @@ class DealResult(BaseModel):
     agreed: bool
     final_price: float | None = None
     terms: dict | None = None
+    # Set when the deal was refused before signing, e.g. closing price outside
+    # [floor_price, buyer_budget] or not a finite number. No attestation is issued.
+    failure_reason: str | None = None
     # Phase 2: TDX quote from negotiation (covers final_price + terms + optional data_hash)
     attestation: str | None = None
     # Phase 3: TDX quote from Props verification (covers data_hash + verified + chunk_count)
