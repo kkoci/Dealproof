@@ -9,6 +9,11 @@ Scope: qualitative assessment only — genuine_negotiation and summary.
 Structural checks (convergence, bounds, capitulation) belong exclusively
 in app/picreds/constraints.py where they run deterministically from the
 transcript without LLM judgment, which can misfire on edge cases.
+
+Confidentiality: the report's summary is published (API response, stored
+record), so the auditor is never shown buyer_budget / floor_price or agent
+reasoning — it sees round/role/action/price rows and the final price only.
+Whatever it writes therefore cannot restate a sealed value.
 """
 import json
 import hashlib
@@ -23,8 +28,6 @@ _AUDIT_PROMPT = """You are a neutral compliance auditor inside a Trusted Executi
 
 You have witnessed a negotiation between a buyer and seller.
 
-Buyer budget (hard ceiling): {buyer_budget}
-Seller floor price (hard floor): {floor_price}
 Final agreed price: {final_price}
 
 Transcript:
@@ -56,8 +59,6 @@ class AuditorAgent:
     async def audit(
         self,
         transcript: list[dict],
-        buyer_budget: float,
-        floor_price: float,
         final_price: float,
     ) -> AuditReport | None:
         try:
@@ -69,8 +70,6 @@ class AuditorAgent:
                 messages=[{
                     "role": "user",
                     "content": _AUDIT_PROMPT.format(
-                        buyer_budget=buyer_budget,
-                        floor_price=floor_price,
                         final_price=final_price,
                         transcript=json.dumps(transcript, indent=2),
                     ),
@@ -97,5 +96,5 @@ class AuditorAgent:
             return AuditReport(**fields, credential_hash=credential_hash)
 
         except Exception as exc:
-            logger.warning(f"AuditorAgent: audit failed (non-fatal) — {type(exc).__name__}: {exc}")
+            logger.warning(f"AuditorAgent: audit failed (non-fatal) — {type(exc).__name__}")
             raise

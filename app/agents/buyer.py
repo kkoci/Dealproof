@@ -1,6 +1,7 @@
 import json
 import anthropic
 from app.config import settings
+from app.agents.moves import parse_price, public_move
 
 # Phase 2: upgraded from anthropic.Anthropic (sync) to anthropic.AsyncAnthropic
 # so that Claude API calls are truly non-blocking inside the async event loop.
@@ -47,14 +48,20 @@ class BuyerAgent:
         self.budget = budget
         self.requirements = requirements
         self.client = anthropic.AsyncAnthropic(api_key=settings.anthropic_api_key)
-        self.system_prompt = BUYER_SYSTEM_PROMPT.format(
-            budget=budget,
-            requirements=requirements,
-        )
+        self.system_prompt = self._render(budget, requirements, memory_context, quality_context)
+        # Same prompt with the budget redacted. Used for the πCreds policy audit
+        # and its code_hash: hashing the real prompt would let anyone brute-force
+        # a low-entropy budget from the published hash.
+        self.sealed_system_prompt = self._render("[SEALED]", requirements, memory_context, quality_context)
+
+    @staticmethod
+    def _render(budget, requirements: str, memory_context: str, quality_context: str) -> str:
+        prompt = BUYER_SYSTEM_PROMPT.format(budget=budget, requirements=requirements)
         if memory_context:
-            self.system_prompt += _MEMORY_BLOCK.format(memory_context=memory_context)
+            prompt += _MEMORY_BLOCK.format(memory_context=memory_context)
         if quality_context:
-            self.system_prompt += _QUALITY_BLOCK.format(quality_context=quality_context)
+            prompt += _QUALITY_BLOCK.format(quality_context=quality_context)
+        return prompt
 
     async def evaluate_offer(self, seller_offer: dict, history: list[dict]) -> dict:
         messages = self._build_messages(history, seller_offer)
@@ -73,8 +80,9 @@ class BuyerAgent:
         messages = []
         for entry in history:
             role = "user" if entry["role"] == "seller" else "assistant"
-            messages.append({"role": role, "content": json.dumps(entry["content"])})
-        messages.append({"role": "user", "content": f"Seller's offer: {json.dumps(current_offer)}"})
+            # Only {action, price, terms} — reasoning never crosses agents.
+            messages.append({"role": role, "content": json.dumps(public_move(entry["content"]))})
+        messages.append({"role": "user", "content": f"Seller's offer: {json.dumps(public_move(current_offer))}"})
         return messages
 
     def _parse_response(self, raw: str) -> dict:
@@ -87,7 +95,8 @@ class BuyerAgent:
 
         return {
             "action": data.get("action", "reject"),
-            "price": float(data.get("price") or 0),
+            # Strict: only finite JSON numbers; str/bool/null/NaN/inf -> None, never coerced.
+            "price": parse_price(data.get("price")),
             "terms": data.get("terms", {}),
             "reasoning": data.get("reasoning", ""),
         }

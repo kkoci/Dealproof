@@ -32,7 +32,14 @@ from app.api.schemas import (
 )
 from app.agents.buyer import BuyerAgent
 from app.agents.seller import SellerAgent
-from app.agents.negotiation import run_negotiation
+from app.agents.negotiation import NegotiationResult, run_negotiation
+from app.agents.signing import (
+    DEAL_REFUSED_REASON,
+    DealRefused,
+    log_refusal,
+    sign_deal,
+    validate_deal_price,
+)
 from app.agents.auditor import AuditorAgent
 from app.agents.arbitrator import ArbitratorAgent
 from app.tee.attestation import get_enclave_quote, sign_result
@@ -238,13 +245,16 @@ async def _negotiate_deal(deal_id: str, payload: DealCreate) -> DealResult:
     buyer_memory_context = ""
     seller_memory_context = ""
     try:
+        # Queries must never carry the limits: they go to the memory sidecar and
+        # on to its embedding provider, and they select what each agent recalls
+        # (the seller's query previously held the BUYER's budget — a side channel).
         buyer_memories = await search_memories(
             "buyer",
-            f"counterparty offering {payload.data_description} at floor {payload.floor_price}"
+            f"counterparty offering {payload.data_description}"
         )
         seller_memories = await search_memories(
             "seller",
-            f"buyer with budget {payload.buyer_budget} requiring {payload.buyer_requirements}"
+            f"buyer requiring {payload.buyer_requirements}"
         )
         buyer_memory_context = _format_memories(buyer_memories)
         seller_memory_context = _format_memories(seller_memories)
@@ -295,7 +305,24 @@ async def _negotiate_deal(deal_id: str, payload: DealCreate) -> DealResult:
         data_hash=data_hash_for_attestation,
         memory_hash=memory_hash,
         arbitrator=ArbitratorAgent(),
+        deal_id=deal_id,
     )
+
+    # Belt-and-braces: re-validate the agreed price against the limits before
+    # ANY post-deal step (memory write, πCreds, Auditor, re-attestation,
+    # escrow). run_negotiation already signs through sign_deal, so this only
+    # fires if that invariant is ever broken.
+    def _refuse(code: str) -> NegotiationResult:
+        log_refusal(deal_id, code)
+        return NegotiationResult(
+            agreed=False, transcript=result.transcript, failure_reason=DEAL_REFUSED_REASON
+        )
+
+    if result.agreed:
+        try:
+            validate_deal_price(result.final_price, payload.buyer_budget, payload.floor_price)
+        except DealRefused as exc:
+            result = _refuse(exc.code)
 
     # ------------------------------------------------------------------ #
     # Step M2 — store deal outcome + capture post-deal memory hash (non-fatal)
@@ -351,17 +378,19 @@ async def _negotiate_deal(deal_id: str, payload: DealCreate) -> DealResult:
         # ------------------------------------------------------------------ #
         # Step P — πCreds: audit agent policy + deal conduct (non-fatal)
         #
-        # Policy credentials: read each agent's system prompt inside the TEE
-        #   and certify what rules it is bound by, without revealing the prompt.
+        # Policy credentials: read each agent's SEALED system prompt (limits
+        #   replaced by [SEALED]) and certify what rules it is bound by. The
+        #   code_hash is over the sealed prompt too: a hash of the real prompt
+        #   would let anyone brute-force a low-entropy budget/floor.
         # Conduct credential: review the transcript and certify neither agent
         #   violated their hard constraints during this negotiation.
         # ------------------------------------------------------------------ #
         try:
-            buyer_code_hash = hashlib.sha256(buyer.system_prompt.encode()).hexdigest()
-            seller_code_hash = hashlib.sha256(seller.system_prompt.encode()).hexdigest()
+            buyer_code_hash = hashlib.sha256(buyer.sealed_system_prompt.encode()).hexdigest()
+            seller_code_hash = hashlib.sha256(seller.sealed_system_prompt.encode()).hexdigest()
 
-            buyer_policy = await audit_agent_policy("buyer", buyer.system_prompt)
-            seller_policy = await audit_agent_policy("seller", seller.system_prompt)
+            buyer_policy = await audit_agent_policy("buyer", buyer.sealed_system_prompt)
+            seller_policy = await audit_agent_policy("seller", seller.sealed_system_prompt)
 
             transcript_data = [
                 {"round": r.round, "role": r.role, "action": r.action, "price": r.price}
@@ -389,9 +418,8 @@ async def _negotiate_deal(deal_id: str, payload: DealCreate) -> DealResult:
                 {"round": r.round, "role": r.role, "action": r.action, "price": r.price}
                 for r in result.transcript
             ]
-            audit = await AuditorAgent().audit(
-                transcript_data_audit, payload.buyer_budget, payload.floor_price, result.final_price
-            )
+            # The Auditor is never shown the limits (its summary is published).
+            audit = await AuditorAgent().audit(transcript_data_audit, result.final_price)
             if audit is not None:
                 audit_report = {
                     "genuine_negotiation": audit.genuine_negotiation,
@@ -415,35 +443,44 @@ async def _negotiate_deal(deal_id: str, payload: DealCreate) -> DealResult:
         _has_audit = bool(audit_credential_hash)
         _has_memory_context = bool(memory_context_hash)
         if (_has_memory or _has_picreds or _has_audit or _has_memory_context) and result.final_price is not None:
+            evidence: dict = {}
+            if memory_hash:
+                evidence["memory_hash"] = memory_hash
+            if memory_hash_post:
+                evidence["memory_hash_post"] = memory_hash_post
+            if _has_memory:
+                evidence["memory_attested"] = True
+            if picreds_hash:
+                evidence["picreds_hash"] = picreds_hash
+                evidence["picreds_attested"] = True
+            if audit_credential_hash:
+                evidence["audit_credential_hash"] = audit_credential_hash
+            if memory_context_hash:
+                evidence["memory_context_hash"] = memory_context_hash
+            if memory_write_hash:
+                evidence["memory_write_hash"] = memory_write_hash
+            if quality_hash:
+                evidence["quality_hash"] = quality_hash
             try:
-                # Uses the module-level sign_result (same function as before) rather
-                # than a local re-import, so it is patchable as app.api.routes.sign_result
-                # like every other route dependency.
-                sign_payload: dict = {"final_price": result.final_price, "terms": result.terms or {}}
-                if data_hash_for_attestation:
-                    sign_payload["data_hash"] = data_hash_for_attestation
-                    sign_payload["data_verified"] = True
-                if memory_hash:
-                    sign_payload["memory_hash"] = memory_hash
-                if memory_hash_post:
-                    sign_payload["memory_hash_post"] = memory_hash_post
-                if _has_memory:
-                    sign_payload["memory_attested"] = True
-                if picreds_hash:
-                    sign_payload["picreds_hash"] = picreds_hash
-                    sign_payload["picreds_attested"] = True
-                if audit_credential_hash:
-                    sign_payload["audit_credential_hash"] = audit_credential_hash
-                if memory_context_hash:
-                    sign_payload["memory_context_hash"] = memory_context_hash
-                if memory_write_hash:
-                    sign_payload["memory_write_hash"] = memory_write_hash
-                if quality_hash:
-                    sign_payload["quality_hash"] = quality_hash
-                result.attestation = await sign_result(sign_payload)
+                # Same single entry point as the negotiation loop: converts the
+                # price once, validates it against the limits, signs that value.
+                _, result.attestation = await sign_deal(
+                    result.final_price, result.terms or {},
+                    buyer_budget=payload.buyer_budget, floor_price=payload.floor_price,
+                    data_hash=data_hash_for_attestation or None,
+                    evidence=evidence, deal_id=deal_id,
+                )
                 logger.info(f"Deal {deal_id}: re-attested with full evidence chain")
+            except DealRefused:
+                # A price that fails validation is never attested — refuse the
+                # whole deal rather than keep the earlier quote.
+                result = NegotiationResult(
+                    agreed=False, transcript=result.transcript, failure_reason=DEAL_REFUSED_REASON
+                )
             except Exception as exc:
-                logger.warning(f"Deal {deal_id}: evidence chain re-attestation failed (non-fatal) — {exc}")
+                logger.warning(
+                    f"Deal {deal_id}: evidence chain re-attestation failed (non-fatal) — {type(exc).__name__}"
+                )
 
     # ------------------------------------------------------------------ #
     # Step 3b — on-chain deal completion (Phase 4, optional)
@@ -501,7 +538,7 @@ async def _negotiate_deal(deal_id: str, payload: DealCreate) -> DealResult:
                 action=r.action,
                 price=r.price,
                 terms=r.terms,
-                reasoning=r.reasoning,
+                # reasoning is deliberately omitted: it never leaves the TEE process
             )
             for r in result.transcript
         ],
@@ -620,7 +657,12 @@ async def negotiate(deal_id: str) -> DealResult:
         )
 
     payload = DealCreate(**row["payload"])
-    return await _negotiate_deal(deal_id, payload)
+    try:
+        return await _negotiate_deal(deal_id, payload)
+    finally:
+        # Limits were only stored so this call could run; remove them now,
+        # whatever the outcome (agreed, failed, 400 on bad proof, or error).
+        await db.scrub_deal_limits(deal_id)
 
 
 @router.post("/deals/run", response_model=DealResult, status_code=200)
@@ -631,7 +673,8 @@ async def create_and_negotiate(payload: DealCreate) -> DealResult:
     skips data verification and runs the Phase 1/2 flow.
     """
     deal_id = str(uuid.uuid4())
-    await db.create_deal(deal_id, payload.model_dump())
+    # Single-call flow: the limits are held in memory only and never stored.
+    await db.create_deal(deal_id, db.without_limits(payload.model_dump()))
     return await _negotiate_deal(deal_id, payload)
 
 

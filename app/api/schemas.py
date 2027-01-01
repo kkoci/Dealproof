@@ -150,12 +150,13 @@ class DealCreate(BaseModel):
 
 
 class NegotiationRound(BaseModel):
+    # Public view of one move. Agent reasoning is deliberately absent: it is
+    # private to the agent that wrote it and never leaves the TEE process.
     round: int
     role: str
     action: str
-    price: float
+    price: float | None  # None when the agent stated no valid price (e.g. on reject)
     terms: dict
-    reasoning: str
 
 
 class PiCred(BaseModel):

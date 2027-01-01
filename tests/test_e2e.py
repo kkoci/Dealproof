@@ -157,7 +157,7 @@ def test_e2e_full_deal_with_proof(client):
     }
 
     with patch("app.props.verifier.sign_result", new_callable=AsyncMock, return_value="verification-quote-xyz"), \
-         patch("app.agents.negotiation.sign_result", new_callable=AsyncMock, return_value="deal-quote-abc"), \
+         patch("app.agents.signing.sign_result", new_callable=AsyncMock, return_value="deal-quote-abc"), \
          patch("app.agents.buyer.BuyerAgent.evaluate_offer", new_callable=AsyncMock) as mock_buyer, \
          patch("app.agents.seller.SellerAgent.make_offer", new_callable=AsyncMock) as mock_seller:
 
@@ -207,7 +207,7 @@ def test_e2e_deal_without_proof(client):
     data_hash = "a" * 64
     payload = {**BASE_PAYLOAD, "data_hash": data_hash}
 
-    with patch("app.agents.negotiation.sign_result", new_callable=AsyncMock, return_value="deal-quote-noproof"), \
+    with patch("app.agents.signing.sign_result", new_callable=AsyncMock, return_value="deal-quote-noproof"), \
          patch("app.agents.buyer.BuyerAgent.evaluate_offer", new_callable=AsyncMock) as mock_buyer, \
          patch("app.agents.seller.SellerAgent.make_offer", new_callable=AsyncMock) as mock_seller:
 
@@ -233,7 +233,7 @@ def test_e2e_deal_sign_payload_includes_data_hash_when_proof_present(client):
     payload = {**BASE_PAYLOAD, "data_hash": data_hash, "seller_proof": seller_proof}
 
     with patch("app.props.verifier.sign_result", new_callable=AsyncMock, return_value="vq"), \
-         patch("app.agents.negotiation.sign_result", new_callable=AsyncMock, return_value="dq") as mock_deal_sign, \
+         patch("app.agents.signing.sign_result", new_callable=AsyncMock, return_value="dq") as mock_deal_sign, \
          patch("app.agents.buyer.BuyerAgent.evaluate_offer", new_callable=AsyncMock, return_value=_agent_response("accept", 700.0)), \
          patch("app.agents.seller.SellerAgent.make_offer", new_callable=AsyncMock, return_value=_agent_response("offer", 700.0)):
 
@@ -261,7 +261,7 @@ def test_e2e_bad_proof_returns_400(client):
     }
 
     with patch("app.props.verifier.sign_result", new_callable=AsyncMock) as mock_v_sign, \
-         patch("app.agents.negotiation.sign_result", new_callable=AsyncMock) as mock_deal_sign:
+         patch("app.agents.signing.sign_result", new_callable=AsyncMock) as mock_deal_sign:
 
         response = client.post("/api/deals/run", json=payload)
 
@@ -282,7 +282,7 @@ def test_e2e_bad_proof_deal_status_is_verification_failed(client):
     payload = {**BASE_PAYLOAD, "data_hash": data_hash, "seller_proof": seller_proof}
 
     with patch("app.props.verifier.sign_result", new_callable=AsyncMock), \
-         patch("app.agents.negotiation.sign_result", new_callable=AsyncMock):
+         patch("app.agents.signing.sign_result", new_callable=AsyncMock):
 
         # Step 1 — create deal (succeeds)
         r = client.post("/api/deals", json=payload)
@@ -307,7 +307,7 @@ def test_e2e_negotiation_fails(client):
     payload = {**BASE_PAYLOAD, "data_hash": data_hash, "seller_proof": seller_proof}
 
     with patch("app.props.verifier.sign_result", new_callable=AsyncMock, return_value="vq"), \
-         patch("app.agents.negotiation.sign_result", new_callable=AsyncMock) as mock_deal_sign, \
+         patch("app.agents.signing.sign_result", new_callable=AsyncMock) as mock_deal_sign, \
          patch("app.agents.buyer.BuyerAgent.evaluate_offer", new_callable=AsyncMock) as mock_buyer, \
          patch("app.agents.seller.SellerAgent.make_offer", new_callable=AsyncMock) as mock_seller:
 
@@ -336,7 +336,7 @@ def test_e2e_two_step_flow(client):
     payload = {**BASE_PAYLOAD, "data_hash": data_hash, "seller_proof": seller_proof}
 
     with patch("app.props.verifier.sign_result", new_callable=AsyncMock, return_value="vq-two-step"), \
-         patch("app.agents.negotiation.sign_result", new_callable=AsyncMock, return_value="dq-two-step"), \
+         patch("app.agents.signing.sign_result", new_callable=AsyncMock, return_value="dq-two-step"), \
          patch("app.agents.buyer.BuyerAgent.evaluate_offer", new_callable=AsyncMock, return_value=_agent_response("accept", 720.0)), \
          patch("app.agents.seller.SellerAgent.make_offer", new_callable=AsyncMock, return_value=_agent_response("offer", 720.0)):
 
@@ -365,7 +365,7 @@ def test_e2e_duplicate_negotiate_returns_409(client):
     payload = {**BASE_PAYLOAD, "data_hash": data_hash, "seller_proof": seller_proof}
 
     with patch("app.props.verifier.sign_result", new_callable=AsyncMock, return_value="vq"), \
-         patch("app.agents.negotiation.sign_result", new_callable=AsyncMock, return_value="dq"), \
+         patch("app.agents.signing.sign_result", new_callable=AsyncMock, return_value="dq"), \
          patch("app.agents.buyer.BuyerAgent.evaluate_offer", new_callable=AsyncMock, return_value=_agent_response("accept", 700.0)), \
          patch("app.agents.seller.SellerAgent.make_offer", new_callable=AsyncMock, return_value=_agent_response("offer", 700.0)):
 
@@ -389,7 +389,7 @@ def test_e2e_memory_attested_in_response(client):
 
     fake_hash = "f" * 64
 
-    with patch("app.agents.negotiation.sign_result", new_callable=AsyncMock, return_value="deal-quote-mem"), \
+    with patch("app.agents.signing.sign_result", new_callable=AsyncMock, return_value="deal-quote-mem"), \
          patch("app.agents.buyer.BuyerAgent.evaluate_offer", new_callable=AsyncMock, return_value=_agent_response("accept", 700.0)), \
          patch("app.agents.seller.SellerAgent.make_offer", new_callable=AsyncMock, return_value=_agent_response("offer", 700.0)), \
          patch("app.api.routes.search_memories", new_callable=AsyncMock, return_value=[{"content": "past deal at 700"}]), \
@@ -461,8 +461,8 @@ def test_e2e_reattestation_when_auditor_produces_report(client):
         summary="ok", credential_hash="f" * 64,
     )
 
-    with patch("app.agents.negotiation.sign_result", new_callable=AsyncMock, return_value="deal-quote"), \
-         patch("app.api.routes.sign_result", new_callable=AsyncMock, return_value="evidence-chain-quote") as mock_reattest, \
+    with patch("app.agents.signing.sign_result", new_callable=AsyncMock,
+               side_effect=["deal-quote", "evidence-chain-quote"]) as mock_sign, \
          patch("app.api.routes.AuditorAgent.audit", new_callable=AsyncMock, return_value=report), \
          patch("app.agents.buyer.BuyerAgent.evaluate_offer", new_callable=AsyncMock) as mock_buyer, \
          patch("app.agents.seller.SellerAgent.make_offer", new_callable=AsyncMock) as mock_seller:
@@ -474,7 +474,18 @@ def test_e2e_reattestation_when_auditor_produces_report(client):
     assert body["agreed"] is True
     assert body["attestation"] == "evidence-chain-quote"
     assert body["audit_report"]["credential_hash"] == "f" * 64
-    mock_reattest.assert_awaited_once()
-    signed = mock_reattest.call_args.args[0]
-    assert signed["final_price"] == 750.0
-    assert signed["audit_credential_hash"] == "f" * 64
+    # Both signatures go through the single signing function; check exact payloads.
+    assert mock_sign.await_count == 2
+    first, second = mock_sign.await_args_list
+    # No seller_proof → no Props data_hash in either payload.
+    # memory_hash ":" comes from the fixture's empty sidecar hashes ("" + ":" + "").
+    assert first.args[0] == {"final_price": 750.0, "terms": {"access_scope": "full", "duration_days": 365}}
+    assert first.kwargs == {"memory_hash": ":"}
+    assert second.args[0] == {
+        "final_price": 750.0,
+        "terms": {"access_scope": "full", "duration_days": 365},
+        "memory_hash": ":", "memory_hash_post": ":",
+        "audit_credential_hash": "f" * 64,
+    }
+    assert second.kwargs == {"memory_hash": ""}
+    assert type(second.args[0]["final_price"]) is float

@@ -76,9 +76,8 @@ class ArbitratorAgent:
             # silently yields buyer_budget, i.e. the buyer pays the maximum on
             # garbage output. Return None so the deal stays unagreed.
             if not is_finite_number(raw_price):
-                logger.warning(
-                    f"ArbitratorAgent: invalid proposed price {raw_price!r} — no settlement"
-                )
+                # Never log the value itself (it may be the refused price).
+                logger.warning("ArbitratorAgent: no settlement (price_invalid)")
                 return None
             # Clamp finite prices within [floor_price, buyer_budget] — code enforces
             # this regardless of LLM output
@@ -90,5 +89,5 @@ class ArbitratorAgent:
             )
 
         except Exception as exc:
-            logger.warning(f"ArbitratorAgent: arbitration failed (non-fatal) — {exc}")
+            logger.warning(f"ArbitratorAgent: arbitration failed (non-fatal) — {type(exc).__name__}")
             return None

@@ -203,7 +203,7 @@ async def test_negotiation_agreed_has_attestation():
     # not in app.tee.attestation (where it is *defined*).
     with patch.object(seller.client.messages, "create", side_effect=seller_respond), \
          patch.object(buyer.client.messages, "create", side_effect=buyer_respond), \
-         patch("app.agents.negotiation.sign_result", new_callable=AsyncMock) as mock_sign:
+         patch("app.agents.signing.sign_result", new_callable=AsyncMock) as mock_sign:
         mock_sign.return_value = mock_quote
         result = await run_negotiation(buyer, seller, max_rounds=3)
 

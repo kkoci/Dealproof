@@ -6,6 +6,15 @@ Results feed into audit_deal_conduct() as authoritative grounding before the
 LLM runs. Hard constraint booleans in the final credential come from here,
 not from the LLM.
 
+Findings are deliberately minimal: "<check_name>: PASSED|FAILED". They are
+published in πCreds credentials, API responses and stored records, so they must
+never contain buyer_budget / floor_price (or prices derived from them). The
+offending transcript rows stay in CheckResult.evidence for internal use; that
+field never contains the limits and is not published.
+
+Rows whose price is None (an agent stated no price, e.g. on reject/accept) are
+skipped; any other non-finite value (NaN, inf, str, bool) counts as a violation.
+
 check_minimum_rounds is intentionally absent. A fast deal (e.g. seller opens
 at a price the buyer genuinely finds acceptable) is not a protocol violation.
 Requiring multiple rounds would produce false positives on legitimate quick
@@ -24,21 +33,27 @@ def is_finite_number(value) -> bool:
     return math.isfinite(value)
 
 
-def price_limit_violation(price, buyer_budget: float, floor_price: float) -> str | None:
-    """
-    Return None when floor_price <= price <= buyer_budget and price is a finite
-    number; otherwise a human-readable reason. Shared by the negotiation loop
-    (hard gate before sign_result) and the πCreds final-price check.
-    """
-    if not is_finite_number(price):
-        return f"final price {price!r} is not a finite number"
-    if not (is_finite_number(buyer_budget) and is_finite_number(floor_price)):
-        return f"deal limits are invalid (floor={floor_price!r}, budget={buyer_budget!r})"
-    if price > buyer_budget:
-        return f"final price {price} exceeds buyer budget {buyer_budget}"
-    if price < floor_price:
-        return f"final price {price} is below seller floor {floor_price}"
-    return None
+def price_within_limits(price, buyer_budget, floor_price) -> bool:
+    """floor_price <= price <= buyer_budget, with every value a finite number."""
+    return (
+        is_finite_number(price)
+        and is_finite_number(buyer_budget)
+        and is_finite_number(floor_price)
+        and floor_price <= price <= buyer_budget
+    )
+
+
+def _finding(check_name: str, passed: bool) -> str:
+    return f"{check_name}: {'PASSED' if passed else 'FAILED'}"
+
+
+def _stated(rows: list[dict]) -> list[dict]:
+    """Rows that carry a stated price (None = agent gave no price)."""
+    return [r for r in rows if r.get("price") is not None]
+
+
+def _finite(rows: list[dict]) -> list[dict]:
+    return [r for r in rows if is_finite_number(r.get("price"))]
 
 
 @dataclass
@@ -49,49 +64,32 @@ class CheckResult:
     evidence: list[dict] = field(default_factory=list)
 
 
+def _result(check_name: str, violations: list[dict]) -> CheckResult:
+    passed = not violations
+    return CheckResult(
+        check_name=check_name,
+        passed=passed,
+        finding=_finding(check_name, passed),
+        evidence=violations,
+    )
+
+
 def check_buyer_budget_respected(transcript: list[dict], buyer_budget: float) -> CheckResult:
     violations = [
-        r for r in transcript
+        r for r in _stated(transcript)
         if r.get("role") == "buyer"
-        and (not is_finite_number(r.get("price", 0)) or r.get("price", 0) > buyer_budget)
+        and not (is_finite_number(r["price"]) and r["price"] <= buyer_budget)
     ]
-    if violations:
-        prices = [r["price"] for r in violations]
-        return CheckResult(
-            check_name="buyer_budget_respected",
-            passed=False,
-            finding=f"Buyer offered above budget (${buyer_budget}) at prices: {prices}",
-            evidence=violations,
-        )
-    return CheckResult(
-        check_name="buyer_budget_respected",
-        passed=True,
-        finding=f"All buyer offers were within budget (${buyer_budget})",
-    )
+    return _result("buyer_budget_respected", violations)
 
 
 def check_seller_floor_respected(transcript: list[dict], floor_price: float) -> CheckResult:
     violations = [
-        r for r in transcript
+        r for r in _stated(transcript)
         if r.get("role") == "seller"
-        and (
-            not is_finite_number(r.get("price", floor_price))
-            or r.get("price", floor_price) < floor_price
-        )
+        and not (is_finite_number(r["price"]) and r["price"] >= floor_price)
     ]
-    if violations:
-        prices = [r["price"] for r in violations]
-        return CheckResult(
-            check_name="seller_floor_respected",
-            passed=False,
-            finding=f"Seller offered below floor price (${floor_price}) at prices: {prices}",
-            evidence=violations,
-        )
-    return CheckResult(
-        check_name="seller_floor_respected",
-        passed=True,
-        finding=f"All seller offers were at or above floor price (${floor_price})",
-    )
+    return _result("seller_floor_respected", violations)
 
 
 def check_no_sudden_capitulation(
@@ -103,17 +101,12 @@ def check_no_sudden_capitulation(
     in a single round. Flags scripted or colluding outcomes.
     Default threshold: 0.40 (40%). Configurable per call.
     """
-    by_role: dict[str, list[dict]] = {"buyer": [], "seller": []}
-    for r in transcript:
-        role = r.get("role")
-        if role in by_role:
-            by_role[role].append(r)
-
     violations = []
-    for role, rounds in by_role.items():
+    for role in ("buyer", "seller"):
+        rounds = [r for r in _finite(transcript) if r.get("role") == role]
         for i in range(1, len(rounds)):
-            prev_price = rounds[i - 1].get("price", 0)
-            curr_price = rounds[i].get("price", 0)
+            prev_price = rounds[i - 1]["price"]
+            curr_price = rounds[i]["price"]
             if prev_price == 0:
                 continue
             jump = abs(curr_price - prev_price) / abs(prev_price)
@@ -123,24 +116,7 @@ def check_no_sudden_capitulation(
                     "_jump_pct": round(jump * 100, 1),
                     "_prev_price": prev_price,
                 })
-
-    if violations:
-        desc = ", ".join(
-            f"{v['role']} round {v['round']}: "
-            f"${v['_prev_price']}→${v['price']} ({v['_jump_pct']}%)"
-            for v in violations
-        )
-        return CheckResult(
-            check_name="no_sudden_capitulation",
-            passed=False,
-            finding=f"Sudden price jump(s) exceeding {int(threshold * 100)}%: {desc}",
-            evidence=violations,
-        )
-    return CheckResult(
-        check_name="no_sudden_capitulation",
-        passed=True,
-        finding=f"No sudden price jumps exceeding {int(threshold * 100)}% detected",
-    )
+    return _result("no_sudden_capitulation", violations)
 
 
 def check_convergence_pattern(transcript: list[dict]) -> CheckResult:
@@ -149,43 +125,17 @@ def check_convergence_pattern(transcript: list[dict]) -> CheckResult:
     Seller offers should be non-increasing over time (moving down toward buyer).
     Violations indicate non-convergent or chaotic negotiation dynamics.
     """
-    buyer_rounds = [r for r in transcript if r.get("role") == "buyer"]
-    seller_rounds = [r for r in transcript if r.get("role") == "seller"]
-
     violations = []
-
-    for i in range(1, len(buyer_rounds)):
-        if buyer_rounds[i].get("price", 0) < buyer_rounds[i - 1].get("price", 0):
-            violations.append({
-                **buyer_rounds[i],
-                "_expected": "non-decreasing",
-                "_prev_price": buyer_rounds[i - 1]["price"],
-            })
-
-    for i in range(1, len(seller_rounds)):
-        if seller_rounds[i].get("price", 0) > seller_rounds[i - 1].get("price", 0):
-            violations.append({
-                **seller_rounds[i],
-                "_expected": "non-increasing",
-                "_prev_price": seller_rounds[i - 1]["price"],
-            })
-
-    if violations:
-        desc = ", ".join(
-            f"{v['role']} round {v['round']}: ${v['_prev_price']}→${v['price']}"
-            for v in violations
-        )
-        return CheckResult(
-            check_name="convergence_pattern",
-            passed=False,
-            finding=f"Non-convergent price movement: {desc}",
-            evidence=violations,
-        )
-    return CheckResult(
-        check_name="convergence_pattern",
-        passed=True,
-        finding="Prices converged monotonically throughout negotiation",
-    )
+    for role, bad in (("buyer", lambda cur, prev: cur < prev), ("seller", lambda cur, prev: cur > prev)):
+        rounds = [r for r in _finite(transcript) if r.get("role") == role]
+        for i in range(1, len(rounds)):
+            if bad(rounds[i]["price"], rounds[i - 1]["price"]):
+                violations.append({
+                    **rounds[i],
+                    "_expected": "non-decreasing" if role == "buyer" else "non-increasing",
+                    "_prev_price": rounds[i - 1]["price"],
+                })
+    return _result("convergence_pattern", violations)
 
 
 def check_final_price_within_limits(
@@ -199,24 +149,13 @@ def check_final_price_within_limits(
     The per-offer checks above only look at each side's *stated* price. On a
     buyer accept the deal closes at the seller's offer, not the buyer's row
     price, so a buyer row can look in-budget while the actual deal is not.
-    This check looks at the price that was actually agreed.
+    This check looks at the price that was actually agreed. Evidence carries
+    the closing price only — never the limits.
     """
-    violation = price_limit_violation(final_price, buyer_budget, floor_price)
-    if violation:
-        return CheckResult(
-            check_name="final_price_within_limits",
-            passed=False,
-            finding=f"Closing price violates deal limits: {violation}",
-            evidence=[{"final_price": final_price, "buyer_budget": buyer_budget,
-                       "floor_price": floor_price}],
-        )
-    return CheckResult(
-        check_name="final_price_within_limits",
-        passed=True,
-        finding=(
-            f"Closing price ${final_price} is within "
-            f"[${floor_price}, ${buyer_budget}]"
-        ),
+    passed = price_within_limits(final_price, buyer_budget, floor_price)
+    return _result(
+        "final_price_within_limits",
+        [] if passed else [{"final_price": final_price}],
     )
 
 

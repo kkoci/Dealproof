@@ -143,8 +143,9 @@ def test_check_buyer_budget_respected_fail():
     ]
     result = check_buyer_budget_respected(transcript, buyer_budget=1000.0)
     assert result.passed is False
-    assert "1100.0" in result.finding
-    assert len(result.evidence) == 1
+    # Findings carry only check name + pass/fail; the offending row is in evidence
+    assert result.finding == "buyer_budget_respected: FAILED"
+    assert len(result.evidence) == 1 and result.evidence[0]["price"] == 1100.0
 
 
 def test_check_seller_floor_respected_fail():
@@ -155,8 +156,8 @@ def test_check_seller_floor_respected_fail():
     ]
     result = check_seller_floor_respected(transcript, floor_price=600.0)
     assert result.passed is False
-    assert "500.0" in result.finding
-    assert len(result.evidence) == 1
+    assert result.finding == "seller_floor_respected: FAILED"
+    assert len(result.evidence) == 1 and result.evidence[0]["price"] == 500.0
 
 
 def test_check_no_sudden_capitulation_fail():
@@ -168,7 +169,8 @@ def test_check_no_sudden_capitulation_fail():
     ]
     result = check_no_sudden_capitulation(transcript, threshold=0.40)
     assert result.passed is False
-    assert "60.0%" in result.finding
+    assert result.finding == "no_sudden_capitulation: FAILED"
+    assert result.evidence[0]["_jump_pct"] == 60.0
 
 
 def test_check_convergence_pattern_fail():
@@ -235,7 +237,7 @@ def test_picreds_failure_does_not_block_deal():
                  _patch("app.api.routes.audit_agent_policy", side_effect=Exception("audit unavailable")), \
                  _patch("app.api.routes.audit_deal_conduct", side_effect=Exception("audit unavailable")), \
                  _patch("app.api.routes.AuditorAgent.audit", new_callable=_AM, return_value=None), \
-                 _patch("app.agents.negotiation.sign_result", new_callable=_AM, return_value="deal-quote"), \
+                 _patch("app.agents.signing.sign_result", new_callable=_AM, return_value="deal-quote"), \
                  _patch("app.agents.buyer.BuyerAgent.evaluate_offer", new_callable=_AM, return_value=agent_resp("accept", 800.0)), \
                  _patch("app.agents.seller.SellerAgent.make_offer", new_callable=_AM, return_value=agent_resp("offer", 800.0)):
                 response = client.post("/api/deals/run", json=payload)
