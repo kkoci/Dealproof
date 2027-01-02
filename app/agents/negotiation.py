@@ -10,7 +10,8 @@ A refusal returns agreed=False, no attestation, and the generic
 DEAL_REFUSED_REASON.
 
 Confidentiality:
-  - Agents exchange only {action, price, terms} (app.agents.moves.public_move).
+  - Agents exchange only {action, price, terms} (app.agents.moves.public_move),
+    and terms is reduced to the public schema (app.agents.terms.public_terms).
     An agent's reasoning is kept on the internal NegotiationRound for in-TEE
     use but is never sent to the other agent, returned by the API, stored, or
     logged.
@@ -28,6 +29,7 @@ from typing import TYPE_CHECKING
 from app.agents.buyer import BuyerAgent
 from app.agents.moves import public_move
 from app.agents.seller import SellerAgent
+from app.agents.terms import public_terms
 from app.agents.signing import (
     DEAL_REFUSED_REASON,
     REASON_AGENT_PRICE_INVALID,
@@ -86,7 +88,7 @@ def _round(round_num: int, role: str, move: dict, price=None) -> NegotiationRoun
         role=role,
         action=move["action"],
         price=move.get("price") if price is None else price,
-        terms=move.get("terms", {}),
+        terms=public_terms(move.get("terms")),
         reasoning=move.get("reasoning", ""),
     )
 
@@ -110,7 +112,7 @@ async def run_negotiation(
 
     async def close(price, terms: dict, arbitrated: bool = False) -> NegotiationResult:
         try:
-            signed_price, attestation = await sign_deal(
+            signed_price, signed_terms, attestation = await sign_deal(
                 price, terms,
                 buyer_budget=buyer.budget, floor_price=seller.floor_price,
                 data_hash=data_hash, memory_hash=memory_hash, deal_id=deal_id,
@@ -121,7 +123,7 @@ async def run_negotiation(
         return NegotiationResult(
             agreed=True,
             final_price=signed_price,
-            terms=terms,
+            terms=signed_terms,
             attestation=attestation,
             transcript=transcript,
             arbitrated=arbitrated,

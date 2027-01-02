@@ -40,6 +40,7 @@ from app.agents.signing import (
     sign_deal,
     validate_deal_price,
 )
+from app.api.redaction import AUDIT_UNAVAILABLE, public_record
 from app.agents.auditor import AuditorAgent
 from app.agents.arbitrator import ArbitratorAgent
 from app.tee.attestation import get_enclave_quote, sign_result
@@ -408,7 +409,7 @@ async def _negotiate_deal(deal_id: str, payload: DealCreate) -> DealResult:
             picreds_hash = hash_credentials(picreds_raw)
             logger.info(f"Deal {deal_id}: πCreds issued ({len(picreds_raw)} credentials)")
         except Exception as exc:
-            logger.warning(f"Deal {deal_id}: πCreds audit failed (non-fatal) — {exc}")
+            logger.warning(f"Deal {deal_id}: πCreds audit failed (non-fatal) — {type(exc).__name__}")
 
         # ------------------------------------------------------------------ #
         # Step A — Auditor: TEE compliance witness (non-fatal)
@@ -431,8 +432,10 @@ async def _negotiate_deal(deal_id: str, payload: DealCreate) -> DealResult:
                 audit_credential_hash = audit.credential_hash
                 logger.info(f"Deal {deal_id}: Auditor report produced")
         except Exception as exc:
-            audit_error = f"{type(exc).__name__}: {exc}"
-            logger.warning(f"Deal {deal_id}: Auditor failed (non-fatal) — {audit_error}")
+            # Clients get one generic message; the exception text can carry model
+            # output (and so the limits), so only its type is logged.
+            audit_error = AUDIT_UNAVAILABLE
+            logger.warning(f"Deal {deal_id}: Auditor failed (non-fatal) — {type(exc).__name__}")
 
         # Re-attest with the full evidence chain:
         #   deal terms + memory state A→B + πCreds hash + audit credential hash
@@ -464,7 +467,7 @@ async def _negotiate_deal(deal_id: str, payload: DealCreate) -> DealResult:
             try:
                 # Same single entry point as the negotiation loop: converts the
                 # price once, validates it against the limits, signs that value.
-                _, result.attestation = await sign_deal(
+                _, _, result.attestation = await sign_deal(
                     result.final_price, result.terms or {},
                     buyer_budget=payload.buyer_budget, floor_price=payload.floor_price,
                     data_hash=data_hash_for_attestation or None,
@@ -684,7 +687,8 @@ async def get_status(deal_id: str) -> DealStatus:
     if row is None:
         raise HTTPException(status_code=404, detail="Deal not found")
 
-    result = DealResult(**row["result"]) if row["result"] else None
+    # Stored records may predate the current redaction rules: sanitise on read.
+    result = DealResult(**public_record(row["result"])) if row["result"] else None
     return DealStatus(deal_id=row["id"], status=row["status"], result=result)
 
 

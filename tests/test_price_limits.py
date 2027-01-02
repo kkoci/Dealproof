@@ -424,20 +424,21 @@ async def test_sign_deal_exact_payload_and_returns_signed_value():
     from app.agents.signing import sign_deal
 
     with patch("app.agents.signing.sign_result", new_callable=AsyncMock, return_value="q") as mock_sign:
-        price, quote = await sign_deal(
+        price, terms, quote = await sign_deal(
             750, {"access_scope": "full"}, buyer_budget=1000.0, floor_price=500.0,
             data_hash="h" * 64, memory_hash="a:b", deal_id="d1",
         )
 
-    assert (price, quote) == (750.0, "q")
+    assert (price, terms, quote) == (750.0, {"access_scope": "full"}, "q")
     assert type(price) is float
     mock_sign.assert_awaited_once_with(
         {"final_price": 750.0, "terms": {"access_scope": "full"},
          "data_hash": "h" * 64, "data_verified": True},
         memory_hash="a:b",
     )
-    # The value validated is the exact value signed
+    # The value validated is the exact value signed; the terms returned are the terms signed
     assert mock_sign.await_args.args[0]["final_price"] is price
+    assert mock_sign.await_args.args[0]["terms"] == terms
 
 
 @pytest.mark.asyncio

@@ -8,8 +8,11 @@ Changes from Phase 1:
 """
 import logging
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app.api.routes import router
 from app.config import settings
@@ -49,6 +52,18 @@ app.add_middleware(
 )
 
 app.include_router(router)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """
+    422 with {loc, msg, type} per error only. The default handler echoes the
+    rejected `input` back, which (a) crashes on NaN/Infinity — not valid JSON —
+    turning a bad budget into a 500, and (b) reflects request values such as
+    the budget and floor into the response.
+    """
+    errors = [{k: e.get(k) for k in ("loc", "msg", "type")} for e in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
 
 
 @app.get("/health")

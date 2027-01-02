@@ -9,7 +9,12 @@ through sign_deal(). It:
      NaN and +/-inf are refused, never coerced),
   2. validates that exact value against floor_price <= price <= buyer_budget,
   3. signs that same value and returns it, so the caller's final_price is
-     byte-for-byte what the quote covers.
+     byte-for-byte what the quote covers,
+  4. reduces terms to the public schema (app.agents.terms.public_terms), signs
+     those terms and returns them, so stored/returned terms match the quote.
+
+Limits must be finite numbers with 0 < limit <= MAX_DEAL_AMOUNT — the same
+bound DealCreate enforces at the API edge.
 
 No other code may pass a deal price to sign_result(); a static test
 (tests/test_price_limits.py::test_only_sign_deal_may_call_sign_result_with_a_deal)
@@ -21,6 +26,7 @@ reasoning. Clients only ever see DEAL_REFUSED_REASON.
 """
 import logging
 
+from app.agents.terms import public_terms
 from app.picreds.constraints import is_finite_number
 from app.tee.attestation import sign_result
 
@@ -35,6 +41,10 @@ REASON_AGENT_PRICE_INVALID = "agent_price_invalid"
 DEAL_REFUSED_REASON = (
     "Deal refused: the negotiated price failed validation. No attestation was issued."
 )
+
+# Largest budget / floor (and so price) accepted anywhere. Shared with
+# app.api.schemas.DealCreate.
+MAX_DEAL_AMOUNT = 1e12
 
 _RESERVED_KEYS = frozenset({"final_price", "terms"})
 
@@ -51,6 +61,11 @@ def log_refusal(deal_id: str | None, code: str) -> None:
     logger.warning(f"Deal {deal_id or '-'}: refused ({code}) — no attestation")
 
 
+def is_valid_limit(value) -> bool:
+    """A budget or floor: finite number, 0 < value <= MAX_DEAL_AMOUNT. No conversion."""
+    return is_finite_number(value) and 0 < value <= MAX_DEAL_AMOUNT
+
+
 def validate_deal_price(price, buyer_budget, floor_price) -> float:
     """
     Convert `price` once and check it against the limits. Returns the float
@@ -59,7 +74,7 @@ def validate_deal_price(price, buyer_budget, floor_price) -> float:
     if not is_finite_number(price):
         raise DealRefused(REASON_PRICE_INVALID)
     value = float(price)
-    if not (is_finite_number(buyer_budget) and is_finite_number(floor_price)):
+    if not (is_valid_limit(buyer_budget) and is_valid_limit(floor_price)):
         raise DealRefused(REASON_PRICE_OUT_OF_LIMITS)
     if not (floor_price <= value <= buyer_budget):
         raise DealRefused(REASON_PRICE_OUT_OF_LIMITS)
@@ -76,9 +91,9 @@ async def sign_deal(
     memory_hash: str = "",
     evidence: dict | None = None,
     deal_id: str | None = None,
-) -> tuple[float, str]:
+) -> tuple[float, dict, str]:
     """
-    Validate and sign a deal. Returns (signed_price, quote).
+    Validate and sign a deal. Returns (signed_price, signed_terms, quote).
 
     Payload shape (unchanged from before this function existed):
       {final_price, terms}
@@ -94,11 +109,12 @@ async def sign_deal(
         log_refusal(deal_id, exc.code)
         raise
 
-    payload: dict = {"final_price": value, "terms": terms}
+    signed_terms = public_terms(terms)
+    payload: dict = {"final_price": value, "terms": signed_terms}
     if data_hash is not None:
         payload["data_hash"] = data_hash
         payload["data_verified"] = True
     if evidence:
         payload.update(evidence)
     quote = await sign_result(payload, memory_hash=memory_hash)
-    return value, quote
+    return value, signed_terms, quote

@@ -30,7 +30,10 @@ def is_finite_number(value) -> bool:
     """True for a finite int/float. bool, str, None, NaN and ±inf are rejected."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
-    return math.isfinite(value)
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # int too large for a float (e.g. 10**400)
+        return False
 
 
 def price_within_limits(price, buyer_budget, floor_price) -> bool:

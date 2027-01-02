@@ -2,6 +2,7 @@ import json
 import anthropic
 from app.config import settings
 from app.agents.moves import parse_price, public_move
+from app.agents.terms import public_terms
 
 # Phase 2: upgraded from anthropic.Anthropic (sync) to anthropic.AsyncAnthropic
 # so that Claude API calls are truly non-blocking inside the async event loop.
@@ -39,7 +40,7 @@ Hard constraints:
 - Walk away if the seller won't come below your budget after several rounds.
 
 Always respond with valid JSON only, no extra text:
-{{"action": "accept|counter|reject", "price": <float>, "terms": {{"access_scope": "<string>", "duration_days": <int>}}, "reasoning": "<string>"}}
+{{"action": "accept|counter|reject", "price": <float>, "terms": {{"access_scope": "full|subset|sample", "duration_days": <int 1-3650>}}, "reasoning": "<string>"}}
 """
 
 
@@ -97,6 +98,7 @@ class BuyerAgent:
             "action": data.get("action", "reject"),
             # Strict: only finite JSON numbers; str/bool/null/NaN/inf -> None, never coerced.
             "price": parse_price(data.get("price")),
-            "terms": data.get("terms", {}),
+            # Public schema only: unknown keys, nested objects and free text are dropped.
+            "terms": public_terms(data.get("terms")),
             "reasoning": data.get("reasoning", ""),
         }
