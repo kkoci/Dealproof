@@ -17,6 +17,15 @@ Two audit types:
     Code override: genuine_negotiation is set to False if any hard check failed,
     regardless of what the LLM returns.
 
+    Confidentiality: the conduct credential is published (API response, stored
+    record, TDX-attested hash). The LLM sees the limits internally, but only
+    its two booleans are kept — its free text could restate buyer_budget /
+    floor_price, so it is never requested or stored. Findings are
+    "<check>: PASSED|FAILED" strings only.
+
+  Policy audits receive each agent's sealed_system_prompt (limits replaced by
+  [SEALED]), so certified claims cannot contain the limits either.
+
 Both calls use the same Anthropic API already in use for the agents.
 The TEE attestation covers the auditor's output alongside the deal terms,
 so a verifier can confirm the audit ran on the same execution.
@@ -62,8 +71,8 @@ Transcript:
 
 Assess whether there is evidence of collusion (agents coordinating against a third party) and whether the negotiation — beyond the hard constraints — reflects genuine autonomous bargaining.
 
-Respond with valid JSON only, no extra text:
-{{"no_collusion_detected": true|false, "genuine_negotiation": true|false, "findings": ["<finding 1>"], "assessment": "<one sentence — must acknowledge any failed hard constraints>"}}"""
+Respond with valid JSON only, no extra text (booleans only — no free text):
+{{"no_collusion_detected": true|false, "genuine_negotiation": true|false}}"""
 
 
 def _parse(raw: str) -> dict:
@@ -95,7 +104,9 @@ async def audit_deal_conduct(
     final_price: float,
 ) -> dict:
     # Step 1: deterministic constraint checks (authoritative)
-    constraint_results = run_all_checks(transcript, buyer_budget, floor_price)
+    constraint_results = run_all_checks(
+        transcript, buyer_budget, floor_price, final_price=final_price
+    )
     any_hard_failure = not all(r.passed for r in constraint_results.values())
 
     # Step 2: format hard findings for LLM context
@@ -125,11 +136,12 @@ async def audit_deal_conduct(
         "seller_floor_respected":  constraint_results["seller_floor"].passed,
         "no_sudden_capitulation":  constraint_results["capitulation"].passed,
         "convergence_pattern_valid": constraint_results["convergence"].passed,
-        "no_collusion_detected":   llm.get("no_collusion_detected", True),
+        "final_price_within_limits": constraint_results["final_price"].passed,
+        "no_collusion_detected":   bool(llm.get("no_collusion_detected", True)),
         # Code override: genuine_negotiation is False if any hard check failed,
         # regardless of what the LLM returned.
-        "genuine_negotiation": False if any_hard_failure else llm.get("genuine_negotiation", True),
+        "genuine_negotiation": False if any_hard_failure else bool(llm.get("genuine_negotiation", True)),
+        # "<check>: PASSED|FAILED" only. LLM free text (findings/assessment) is
+        # deliberately dropped: it could restate the sealed limits.
         "hard_constraint_findings": [r.finding for r in constraint_results.values()],
-        "llm_findings": llm.get("findings", []),
-        "assessment": llm.get("assessment", ""),
     }

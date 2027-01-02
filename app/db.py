@@ -74,6 +74,33 @@ async def create_deal(deal_id: str, payload: dict) -> None:
         await db.commit()
 
 
+SEALED_PAYLOAD_FIELDS = ("buyer_budget", "floor_price")
+
+
+def without_limits(payload: dict) -> dict:
+    """Copy of a DealCreate payload with the sealed limits removed."""
+    return {k: v for k, v in payload.items() if k not in SEALED_PAYLOAD_FIELDS}
+
+
+async def scrub_deal_limits(deal_id: str) -> None:
+    """
+    Remove buyer_budget / floor_price from a stored deal payload. The two-step
+    flow (POST /deals then /negotiate) must keep them until negotiation runs;
+    after that they are never needed again and must not stay on disk.
+    """
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT payload FROM deals WHERE id = ?", (deal_id,)) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            return
+        payload = json.loads(row[0]) if row[0] else {}
+        await db.execute(
+            "UPDATE deals SET payload = ? WHERE id = ?",
+            (json.dumps(without_limits(payload)), deal_id),
+        )
+        await db.commit()
+
+
 async def update_deal(
     deal_id: str,
     status: str,

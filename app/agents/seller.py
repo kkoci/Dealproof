@@ -1,6 +1,8 @@
 import json
 import anthropic
 from app.config import settings
+from app.agents.moves import parse_price, public_move
+from app.agents.terms import public_terms
 
 # Phase 2: upgraded from anthropic.Anthropic (sync) to anthropic.AsyncAnthropic
 # so that Claude API calls are truly non-blocking inside the async event loop.
@@ -23,7 +25,7 @@ Terms negotiation:
 - If the buyer needs a longer duration, price it in proportionally.
 
 Always respond with valid JSON only, no extra text:
-{{"action": "offer|counter|accept|reject", "price": <float>, "terms": {{"access_scope": "<string>", "duration_days": <int>}}, "reasoning": "<string>"}}
+{{"action": "offer|counter|accept|reject", "price": <float>, "terms": {{"access_scope": "full|subset|sample", "duration_days": <int 1-3650>}}, "reasoning": "<string>"}}
 """
 
 # Phase 6: appended to the seller system prompt when a DKIM email proof was
@@ -89,16 +91,25 @@ class SellerAgent:
         self.floor_price = floor_price
         self.data_description = data_description
         self.client = anthropic.AsyncAnthropic(api_key=settings.anthropic_api_key)
-        self.system_prompt = SELLER_SYSTEM_PROMPT.format(
-            floor_price=floor_price,
-            data_description=data_description,
+        self.system_prompt = self._render(
+            floor_price, data_description, verified_domain, memory_context, quality_context
         )
+        # Floor redacted — used for the πCreds policy audit and its code_hash
+        # (see BuyerAgent.sealed_system_prompt).
+        self.sealed_system_prompt = self._render(
+            "[SEALED]", data_description, verified_domain, memory_context, quality_context
+        )
+
+    @staticmethod
+    def _render(floor_price, data_description, verified_domain, memory_context, quality_context) -> str:
+        prompt = SELLER_SYSTEM_PROMPT.format(floor_price=floor_price, data_description=data_description)
         if memory_context:
-            self.system_prompt += _MEMORY_BLOCK.format(memory_context=memory_context)
+            prompt += _MEMORY_BLOCK.format(memory_context=memory_context)
         if quality_context:
-            self.system_prompt += _QUALITY_BLOCK.format(quality_context=quality_context)
+            prompt += _QUALITY_BLOCK.format(quality_context=quality_context)
         if verified_domain:
-            self.system_prompt += _DKIM_CREDENTIAL_BLOCK.format(domain=verified_domain)
+            prompt += _DKIM_CREDENTIAL_BLOCK.format(domain=verified_domain)
+        return prompt
 
     async def make_offer(self, history: list[dict]) -> dict:
         messages = self._build_messages(history)
@@ -120,7 +131,8 @@ class SellerAgent:
         messages = []
         for entry in history:
             role = "user" if entry["role"] == "buyer" else "assistant"
-            messages.append({"role": role, "content": json.dumps(entry["content"])})
+            # Only {action, price, terms} — reasoning never crosses agents.
+            messages.append({"role": role, "content": json.dumps(public_move(entry["content"]))})
 
         # Ensure last message is from user
         if messages and messages[-1]["role"] == "assistant":
@@ -137,7 +149,9 @@ class SellerAgent:
 
         return {
             "action": data.get("action", "offer"),
-            "price": float(data.get("price") or 0),
-            "terms": data.get("terms", {}),
+            # Strict: only finite JSON numbers; str/bool/null/NaN/inf -> None, never coerced.
+            "price": parse_price(data.get("price")),
+            # Public schema only: unknown keys, nested objects and free text are dropped.
+            "terms": public_terms(data.get("terms")),
             "reasoning": data.get("reasoning", ""),
         }

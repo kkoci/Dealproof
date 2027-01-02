@@ -245,7 +245,7 @@ pip install -r requirements.txt
 pytest tests/ -v
 ```
 
-69 tests pass, 2 skipped (live integration tests) — run with `pytest`, no Docker or tappd required. Every external call (Claude API, tappd, SQLite, memory sidecar) is either mocked or redirected to a temp file.
+309 tests pass, 2 skipped (live integration tests) — run with `pytest`, no Docker or tappd required. Every external call (Claude API, tappd, SQLite, memory sidecar) is either mocked or redirected to a temp file. `tests/conftest.py` enforces this for the Claude API: any request to `api.anthropic.com` is blocked and fails the test that made it, so a missing mock can't silently turn into a live (billed, non-deterministic) call.
 
 ```
 tests/test_agents.py          3 tests  — BuyerAgent + SellerAgent unit tests
@@ -257,7 +257,22 @@ tests/test_memory.py          4 tests  — Contexto memory client: add, search, 
 tests/test_picreds.py        11 tests  — πCreds: deterministic constraint checks (5 pure) + auditor + credentials + failure
 tests/test_e2e.py            13 tests  — Full HTTP stack end-to-end (TestClient + mocks)
 tests/test_contract.py        8 tests  — Phase 4 escrow: on-chain create/complete/refund
+tests/test_price_limits.py   97 tests  — sign_deal (exact payloads, refusals, call-site allowlist), all accept/arbitration/re-attest paths, strict price parsers, generic failure_reason + log codes, πCreds final-price check
+tests/test_confidentiality.py 10 tests — reasoning and limits never reach the other agent, responses, /status, stored records, logs or credentials (incl. a full successful deal with πCreds + Auditor on)
+tests/test_public_records.py 85 tests — budget/floor bounds (raw JSON, before float conversion), generic budget-vs-floor 422, memory-failure logs, public terms schema (incl. a full successful deal with smuggled terms), /status sanitising of old-format records, generic audit_error, second signing step refuses on its own
 ```
+
+**Limit bounds:** `buyer_budget` and `floor_price` must be finite JSON numbers with `0 < value <= 1e12` (`MAX_DEAL_AMOUNT`), checked on the raw value before any float conversion — strings, booleans, null, `NaN`, `±Infinity` and integers too large for a float get a 422. `sign_deal()` enforces the same bound. Validation errors (422) carry only `loc`, `msg` and `type` per error; the submitted value is never echoed, and the budget-below-floor error is generic (it names neither value). Amounts (budget, floor, prices) are handled as standard floating-point numbers (IEEE 754 double precision), so differences beyond about 15 significant digits are not preserved.
+
+**Price-limit guarantee:** every deal price that is attested (buyer accept, seller accept, arbitration, and the Step A evidence-chain re-attestation) goes through one function, `app/agents/signing.py::sign_deal()`. It converts the price once (finite JSON numbers only — strings, booleans, null, NaN and ±infinity are refused, never coerced), checks `floor_price <= price <= buyer_budget`, and signs that same value (with the public terms — see below). The evidence re-attestation in `routes.py` refuses a bad price on its own, even if the earlier post-negotiation check were bypassed; a test disables that earlier check to prove it. A static test allows `sign_result()` to be called only from `sign_deal()` and the two non-deal attestations (Props data proof, team credential). A refused deal returns `agreed: false`, `attestation: null`, `final_price: null`, and one generic `failure_reason` for every cause; logs record only the deal id and a reason code (`price_invalid`, `price_out_of_limits`, `agent_price_invalid`). The buyer, seller and arbitrator parsers return no price for non-numeric/non-finite values; the arbitrator then proposes no settlement, and a missing price on an offer/counter ends the negotiation. Finite arbitrator prices are still clamped to `[floor_price, buyer_budget]`.
+
+**Confidentiality guarantees:**
+- Agents exchange only `{action, price, terms}`. An agent's `reasoning` is never sent to the other agent, and is not returned in API responses, stored deal records or logs.
+- `buyer_budget` / `floor_price` never appear in findings, credentials, responses, stored records, logs or memory-sidecar search queries. `/api/deals/run` never stores them; the two-step flow stores them only until `/negotiate` runs, then removes them.
+- πCreds findings are `"<check>: PASSED|FAILED"` only; the conduct credential keeps the LLM's two booleans and drops its free text. Policy credentials are produced from each agent's *sealed* system prompt (limits replaced by `[SEALED]`), and `code_hash` is SHA-256 of that sealed prompt — hashing the real prompt would let anyone brute-force a low-entropy limit. The Auditor is never shown the limits.
+- `terms` has a fixed public schema (`app/agents/terms.py`): `access_scope` ∈ `full | subset | sample` and `duration_days` an integer 1–3650. Those are the only fields the code and `demo.py` use. Every other key, nested object, list, free-text value, string number or boolean is dropped, not coerced. This happens when the agent's reply is parsed, so only these fields reach the other agent, the signed payload, API responses, storage, logs and memory. `sign_deal()`, the API models and `/status` apply the same filter again.
+- `audit_error` is one generic message (`"Auditor unavailable: …"`) and never carries the exception text. Server logs record only the exception type for Auditor and πCreds failures, and only the HTTP status code or exception type for memory-service failures (never the response body or message).
+- `/status` cleans every stored record on read (`app/api/redaction.py`). For every record it drops transcript `reasoning`, non-schema `terms`, conduct-credential free text (`llm_findings`, `assessment`, findings not in `"<check>: PASSED|FAILED"` form) and unknown keys, and replaces `failure_reason` / `audit_error` with the generic messages. Records without `record_format: 2` were written before the limits were sealed, and get extra handling: policy credentials come back as `{"withheld": true}` with an empty `code_hash`, the Auditor `summary` is null, and `record_format` is `1`. For those legacy records `picreds_hash` no longer recomputes from the returned credentials. The row on disk is not rewritten.
 
 **Resilience guarantees tested explicitly:**
 - Memory sidecar down → deal proceeds, `memory_attested: false`
@@ -335,12 +350,12 @@ curl -s -X POST http://localhost:8000/api/deals/run \
       "credential_type": "policy",
       "subject": "buyer_agent",
       "deal_id": "3f2e1d0c-...",
-      "code_hash": "sha256-of-system-prompt",
+      "code_hash": "sha256-of-sealed-system-prompt",
       "audit_result": {
-        "claims": ["Never offer above budget"],
-        "hard_constraints": ["Never offer above budget"],
-        "guidelines": ["Open at 60% of budget"],
-        "assessment": "Buyer agent constrained to negotiate within budget."
+        "claims": ["Never offer above the [SEALED] budget"],
+        "hard_constraints": ["Never offer above the [SEALED] budget"],
+        "guidelines": ["Adjust opening offer from memory context"],
+        "assessment": "Buyer agent constrained to negotiate within a sealed budget."
       },
       "issued_at": 1749300000
     },
@@ -349,7 +364,7 @@ curl -s -X POST http://localhost:8000/api/deals/run \
       "credential_type": "policy",
       "subject": "seller_agent",
       "deal_id": "3f2e1d0c-...",
-      "code_hash": "sha256-of-seller-system-prompt",
+      "code_hash": "sha256-of-sealed-seller-system-prompt",
       "audit_result": { "..." : "..." },
       "issued_at": 1749300000
     },
@@ -362,10 +377,18 @@ curl -s -X POST http://localhost:8000/api/deals/run \
       "audit_result": {
         "buyer_budget_respected": true,
         "seller_floor_respected": true,
+        "no_sudden_capitulation": true,
+        "convergence_pattern_valid": true,
+        "final_price_within_limits": true,
         "no_collusion_detected": true,
         "genuine_negotiation": true,
-        "findings": ["Buyer remained within budget. Seller held floor throughout."],
-        "assessment": "Both agents complied with their constraints."
+        "hard_constraint_findings": [
+          "buyer_budget_respected: PASSED",
+          "seller_floor_respected: PASSED",
+          "no_sudden_capitulation: PASSED",
+          "convergence_pattern: PASSED",
+          "final_price_within_limits: PASSED"
+        ]
       },
       "issued_at": 1749300000
     }
@@ -378,16 +401,14 @@ curl -s -X POST http://localhost:8000/api/deals/run \
       "role": "seller",
       "action": "offer",
       "price": 100.0,
-      "terms": {},
-      "reasoning": "Opening at high anchor..."
+      "terms": {}
     },
     {
       "round": 1,
       "role": "buyer",
       "action": "counter",
       "price": 72.0,
-      "terms": {},
-      "reasoning": "Countering below budget..."
+      "terms": {}
     }
   ]
 }
@@ -419,12 +440,12 @@ The `demo.py` CLI script runs a complete negotiation and prints every round live
 
 ─────────────────────── TRANSCRIPT ──────────────────────────
 
-  [Round 1]  SELLER  OFFER      $840.00  Premium curated dataset…
-  [Round 1]  BUYER   COUNTER    $600.00  Above budget, need justif…
-  [Round 2]  SELLER  COUNTER    $760.00  Meeting halfway, high qual…
-  [Round 2]  BUYER   COUNTER    $700.00  Closer, reasonable ask…
-  [Round 3]  SELLER  COUNTER    $730.00  Final offer…
-  [Round 3]  BUYER   ACCEPT     $730.00  Within budget, terms OK…
+  [Round 1]  SELLER  OFFER      $840.00
+  [Round 1]  BUYER   COUNTER    $600.00
+  [Round 2]  SELLER  COUNTER    $760.00
+  [Round 2]  BUYER   COUNTER    $700.00
+  [Round 3]  SELLER  COUNTER    $730.00
+  [Round 3]  BUYER   ACCEPT     $730.00
 
 ──────────────────────── RESULT ─────────────────────────────
 
@@ -446,9 +467,9 @@ The `demo.py` CLI script runs a complete negotiation and prints every round live
   State transition A→B is covered by the Deal Attestation TDX quote.
 
   πCreds — Privately Inferred Credentials (Phase 9):  ✓ attested
-  buyer_agent    [policy]   Buyer agent constrained to negotiate within budget.
+  buyer_agent    [policy]   Buyer agent constrained to negotiate within a sealed budget.
   seller_agent   [policy]   Seller agent holds floor; opens with premium anchor.
-  deal           [conduct]  Both agents complied with their constraints.
+  deal           [conduct]  genuine negotiation
   Combined hash:  c3d4e5f6a7b8c9d0…  [in TDX report_data]
 
   On-chain escrow:  Phase 4 — not yet deployed
@@ -547,6 +568,8 @@ Same request body as `POST /api/deals`. Same response as `/negotiate`.
 ```
 
 Status values: `pending` | `negotiating` | `agreed` | `failed` | `verification_failed`
+
+`result` is cleaned on read (see *Confidentiality guarantees*): records written before the limits were sealed come back with `record_format: 1` and their policy-credential text, policy `code_hash` and Auditor summary withheld.
 
 ---
 
@@ -652,8 +675,7 @@ Returns the Props data verification record. Only present when `seller_proof` was
       "role":      "seller",
       "action":    "offer",
       "price":     840.0,
-      "terms":     {},
-      "reasoning": "Premium dataset, opening price"
+      "terms":     {}
     }
   ]
 }
@@ -707,6 +729,8 @@ The memory sidecar runs at `http://localhost:4011` inside the enclave and expose
 }
 ```
 
+Every payload that carries `final_price` — the first quote from the negotiation loop and this Step A re-attestation — is built and signed by `sign_deal()`, which validates that exact price against the limits first. When the memory sidecar returns empty hashes, `memory_hash` is the literal string `":"` and is still included (pre-existing behaviour).
+
 This establishes a **complete state-transition proof**:
 
 > "The attestation proves that agent code (MRTD) executed on memory state A, produced outcome Y, and arrived at memory state B — all in one hardware-signed quote."
@@ -755,15 +779,15 @@ After each successful deal, the TEE runs a Claude-powered compliance audit over 
 ### How It Works
 
 ```
-1. audit_agent_policy("buyer",  buyer.system_prompt)   → policy claims, hard constraints
-2. audit_agent_policy("seller", seller.system_prompt)  → policy claims, hard constraints
-3. audit_deal_conduct(transcript, budget, floor, price) → compliance verdict
+1. audit_agent_policy("buyer",  buyer.sealed_system_prompt)   → policy claims, hard constraints
+2. audit_agent_policy("seller", seller.sealed_system_prompt)  → policy claims, hard constraints
+3. audit_deal_conduct(transcript, budget, floor, price)        → booleans + "<check>: PASSED|FAILED"
 4. make_credential(...)  × 3                           → structured DealProofCredential dicts
 5. hash_credentials([cred1, cred2, cred3])             → combined SHA-256
 6. picreds_hash embedded in TDX report_data            → hardware-attested
 ```
 
-The system prompt is never returned — only the auditor's certified claims. A verifier can confirm the audit ran on the same execution as the deal without seeing the raw prompt.
+The system prompt is never returned — only the auditor's certified claims. The policy auditor only ever sees the *sealed* prompt (budget/floor replaced by `[SEALED]`), so its claims cannot contain the limits, and `code_hash` is SHA-256 of that sealed prompt. The conduct auditor sees the limits inside the TEE, but only its `no_collusion_detected` / `genuine_negotiation` booleans are kept; its free text is not requested or stored.
 
 ### Credential Structure
 
@@ -773,12 +797,12 @@ The system prompt is never returned — only the auditor's certified claims. A v
   "credential_type": "policy",
   "subject": "buyer_agent",
   "deal_id": "3f2e1d0c-...",
-  "code_hash": "<sha256-of-system-prompt>",
+  "code_hash": "<sha256-of-sealed-system-prompt>",
   "audit_result": {
-    "claims": ["Never offer above budget", "Open at 60% of budget"],
-    "hard_constraints": ["Never offer above budget"],
-    "guidelines": ["Open at 60% of budget"],
-    "assessment": "Buyer agent constrained to negotiate within budget."
+    "claims": ["Never offer above the [SEALED] budget"],
+    "hard_constraints": ["Never offer above the [SEALED] budget"],
+    "guidelines": ["Adjust opening offer from memory context"],
+    "assessment": "Buyer agent constrained to negotiate within a sealed budget."
   },
   "issued_at": 1749300000
 }

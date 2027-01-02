@@ -384,22 +384,20 @@ def run_demo(base_url: str, scenario_key: str, two_step: bool, include_proof: bo
 
             role    = entry["role"].upper()
             action  = entry["action"].upper()
-            price   = entry.get("price", 0)
-            reason  = entry.get("reasoning", "")
+            price   = entry.get("price")  # None when the agent stated no valid price
 
             role_str   = CYAN(f"{'SELLER':6}") if entry["role"] == "seller" else YELLOW(f"{'BUYER':6}")
             action_str = GREEN(f"{action:8}") if action in ("ACCEPT",) else \
                          RED(f"{action:8}")   if action in ("REJECT",) else \
                          BLUE(f"{action:8}")
 
-            # Truncate reasoning to keep output clean
-            short_reason = textwrap.shorten(reason, width=45, placeholder="…")
+            # Agent reasoning is private to each agent and is not returned by the API.
+            price_str = f"${price:>9,.2f}" if isinstance(price, (int, float)) else f"{'—':>10}"
 
             print(
                 f"  {DIM(f'[Round {rnd}]'):12} "
                 f"{role_str} {action_str} "
-                f"{BOLD(f'${price:>9,.2f}')}  "
-                f"{DIM(short_reason)}"
+                f"{BOLD(price_str)}"
             )
 
     print()
@@ -469,7 +467,11 @@ def run_demo(base_url: str, scenario_key: str, two_step: bool, include_proof: bo
                 subj     = cred.get("subject", "?")
                 ctype    = cred.get("credential_type", "?")
                 result_  = cred.get("audit_result", {})
-                assess   = result_.get("assessment", "")
+                if ctype == "conduct":
+                    # Conduct credentials carry booleans + "<check>: PASSED|FAILED" only
+                    assess = "genuine negotiation" if result_.get("genuine_negotiation") else "constraint check FAILED"
+                else:
+                    assess = result_.get("assessment", "")
                 short    = textwrap.shorten(assess, width=50, placeholder="…")
                 print(f"  {CYAN(f'{subj:14}')} {DIM(f'[{ctype}]'):16}  {short}")
             if picreds_hash:

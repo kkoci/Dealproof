@@ -52,7 +52,7 @@ async def test_negotiation_reaches_agreement():
 
     with patch.object(seller.client.messages, "create", side_effect=seller_side_effect), \
          patch.object(buyer.client.messages, "create", side_effect=buyer_side_effect), \
-         patch("app.agents.negotiation.sign_result", new_callable=AsyncMock) as mock_sign:
+         patch("app.agents.signing.sign_result", new_callable=AsyncMock) as mock_sign:
         mock_sign.return_value = "mock-tdx-quote-abc123"
         result = await run_negotiation(buyer, seller, max_rounds=5)
 
@@ -86,7 +86,7 @@ async def test_negotiation_with_data_hash_in_attestation():
 
     with patch.object(seller.client.messages, "create", side_effect=seller_respond), \
          patch.object(buyer.client.messages, "create", side_effect=buyer_respond), \
-         patch("app.agents.negotiation.sign_result", new_callable=AsyncMock) as mock_sign:
+         patch("app.agents.signing.sign_result", new_callable=AsyncMock) as mock_sign:
         mock_sign.return_value = "combined-tdx-quote"
         result = await run_negotiation(buyer, seller, max_rounds=3, data_hash=test_data_hash)
 
@@ -121,7 +121,7 @@ async def test_negotiation_without_data_hash_no_data_fields():
 
     with patch.object(seller.client.messages, "create", side_effect=seller_respond), \
          patch.object(buyer.client.messages, "create", side_effect=buyer_respond), \
-         patch("app.agents.negotiation.sign_result", new_callable=AsyncMock) as mock_sign:
+         patch("app.agents.signing.sign_result", new_callable=AsyncMock) as mock_sign:
         mock_sign.return_value = "deal-only-quote"
         result = await run_negotiation(buyer, seller, max_rounds=3, data_hash=None)
 

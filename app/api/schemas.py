@@ -15,6 +15,14 @@ Changes from Phase 2→3 are preserved unchanged (seller_proof, data_verificatio
 from typing import Optional
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.agents.signing import MAX_DEAL_AMOUNT, is_valid_limit
+from app.agents.terms import public_terms
+
+# Stored DealResult format. 2 = written after limits were sealed out of every
+# LLM-produced credential field. Records without it (older code) are treated as
+# legacy by app.api.redaction.public_record when read back.
+RECORD_FORMAT = 2
+
 
 class AttestationResponse(BaseModel):
     """Response for GET /api/attest — the client verifies this before sending any payload."""
@@ -121,6 +129,21 @@ class DealCreate(BaseModel):
         ),
     )
 
+    @field_validator("buyer_budget", "floor_price", mode="before")
+    @classmethod
+    def limit_must_be_bounded_number(cls, v):
+        """
+        Checked on the raw JSON value, before any float conversion: only a
+        finite int/float with 0 < v <= MAX_DEAL_AMOUNT passes. Strings, bools,
+        null, NaN, +/-Infinity (Python's json accepts those literals) and ints
+        too large for a float are all refused.
+        """
+        if not is_valid_limit(v):
+            raise ValueError(
+                f"must be a finite number greater than 0 and at most {MAX_DEAL_AMOUNT:.0e}"
+            )
+        return v
+
     @field_validator("data_hash")
     @classmethod
     def data_hash_must_be_sha256(cls, v: str) -> str:
@@ -142,20 +165,27 @@ class DealCreate(BaseModel):
         Equal values are allowed: the buyer can accept exactly the floor.
         """
         if self.buyer_budget < self.floor_price:
+            # Generic on purpose: the 422 must not contain either value.
             raise ValueError(
-                f"buyer_budget ({self.buyer_budget}) must be >= floor_price ({self.floor_price}). "
+                "buyer_budget must be >= floor_price. "
                 "A deal where the buyer cannot afford the seller's minimum will always fail."
             )
         return self
 
 
 class NegotiationRound(BaseModel):
+    # Public view of one move. Agent reasoning is deliberately absent: it is
+    # private to the agent that wrote it and never leaves the TEE process.
     round: int
     role: str
     action: str
-    price: float
+    price: float | None  # None when the agent stated no valid price (e.g. on reject)
     terms: dict
-    reasoning: str
+
+    @field_validator("terms", mode="before")
+    @classmethod
+    def _public_terms(cls, v):
+        return public_terms(v)
 
 
 class PiCred(BaseModel):
@@ -183,6 +213,9 @@ class DealResult(BaseModel):
     agreed: bool
     final_price: float | None = None
     terms: dict | None = None
+    # Set when the deal was refused before signing, e.g. closing price outside
+    # [floor_price, buyer_budget] or not a finite number. No attestation is issued.
+    failure_reason: str | None = None
     # Phase 2: TDX quote from negotiation (covers final_price + terms + optional data_hash)
     attestation: str | None = None
     # Phase 3: TDX quote from Props verification (covers data_hash + verified + chunk_count)
@@ -205,7 +238,7 @@ class DealResult(BaseModel):
     picreds_attested: bool = False
     # Auditor: read-only TEE witness compliance report
     audit_report: dict | None = None
-    audit_error: str | None = None  # populated when AuditorAgent fails — surfaces exception without log access
+    audit_error: str | None = None  # generic AUDIT_UNAVAILABLE when AuditorAgent fails; never exception text
     # Arbitrator: True when a deadlocked negotiation was resolved by ArbitratorAgent
     arbitrated: bool = False
     # Memory causal chain — closes the two verifiability gaps:
@@ -223,6 +256,13 @@ class DealResult(BaseModel):
     buyer_ens: str | None = None    # ENS name for buyer address, if set
     seller_ens: str | None = None   # ENS name for seller address, if set
     transcript: list[NegotiationRound] = []
+    # 2 for records written by current code; 1 for legacy records sanitised on read
+    record_format: int = RECORD_FORMAT
+
+    @field_validator("terms", mode="before")
+    @classmethod
+    def _public_terms(cls, v):
+        return None if v is None else public_terms(v)
 
 
 # ---------------------------------------------------------------------------

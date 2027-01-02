@@ -93,7 +93,7 @@ async def test_auditor_produces_valid_report():
             return_value=_mock_response(json.dumps(AUDIT_LLM_RESPONSE))
         )
         agent = AuditorAgent()
-        report = await agent.audit(TRANSCRIPT, buyer_budget=1000.0, floor_price=600.0, final_price=780.0)
+        report = await agent.audit(TRANSCRIPT, final_price=780.0)
 
     assert report is not None
     assert report.genuine_negotiation is True
@@ -113,7 +113,7 @@ async def test_auditor_raises_on_failure():
         mock_client.messages.create = AsyncMock(side_effect=Exception("API unavailable"))
         agent = AuditorAgent()
         with pytest.raises(Exception, match="API unavailable"):
-            await agent.audit(TRANSCRIPT, buyer_budget=1000.0, floor_price=600.0, final_price=780.0)
+            await agent.audit(TRANSCRIPT, final_price=780.0)
 
 
 @pytest.mark.asyncio
@@ -129,10 +129,10 @@ async def test_auditor_credential_hash_changes_with_summary():
 
         mock_client.messages.create = AsyncMock(return_value=_mock_response(json.dumps(response_a)))
         agent = AuditorAgent()
-        report_a = await agent.audit(TRANSCRIPT, buyer_budget=1000.0, floor_price=600.0, final_price=780.0)
+        report_a = await agent.audit(TRANSCRIPT, final_price=780.0)
 
         mock_client.messages.create = AsyncMock(return_value=_mock_response(json.dumps(response_b)))
-        report_b = await agent.audit(TRANSCRIPT, buyer_budget=1000.0, floor_price=600.0, final_price=780.0)
+        report_b = await agent.audit(TRANSCRIPT, final_price=780.0)
 
     assert report_a is not None
     assert report_b is not None
