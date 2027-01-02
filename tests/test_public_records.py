@@ -561,3 +561,69 @@ def test_second_signing_step_refuses_bad_price_without_the_early_gate(bad_price,
     assert body["attestation"] is None and body["final_price"] is None
     assert body["failure_reason"] == DEAL_REFUSED_REASON
     assert status["status"] == "failed"
+
+
+# =========================================================================== #
+# Budget-versus-floor 422 carries neither value
+# =========================================================================== #
+
+def test_budget_below_floor_422_reveals_neither_value(tmp_db):
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    body = _base_payload(buyer_budget=FLOOR, floor_price=BUDGET)  # budget 612.34 < floor 987.65
+    with patch("app.api.routes.run_negotiation", new_callable=AsyncMock) as mock_neg, \
+         TestClient(app) as client:
+        responses = [client.post(url, json=body) for url in ("/api/deals/run", "/api/deals")]
+    mock_neg.assert_not_called()
+    for r in responses:
+        assert r.status_code == 422
+        assert "buyer_budget must be >= floor_price" in r.text
+        _assert_clean(r.text, "422 response")
+
+
+# =========================================================================== #
+# Memory service failures: log status code / exception type only
+# =========================================================================== #
+
+MEMORY_SECRET = "MEMORY-SERVICE-BODY-SECRET"
+
+
+def _http_error(status=500):
+    import httpx
+    req = httpx.Request("POST", f"http://memory:4011/v1/{MEMORY_SECRET}")
+    resp = httpx.Response(status, request=req, text=f"error echo: {MEMORY_SECRET} {BUDGET}")
+    return httpx.HTTPStatusError(f"Server error {MEMORY_SECRET}", request=req, response=resp)
+
+
+@pytest.mark.parametrize("failure", ["http", "exception"])
+def test_memory_failures_log_only_status_or_type(failure, tmp_db, caplog):
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    err = (lambda: _http_error(503)) if failure == "http" else \
+          (lambda: RuntimeError(f"connection reset: {MEMORY_SECRET} {BUDGET}"))
+    with caplog.at_level(logging.DEBUG), \
+         patch("app.api.routes.search_memories", new_callable=AsyncMock, side_effect=lambda *a, **k: (_ for _ in ()).throw(err())), \
+         patch("app.api.routes.add_memories", new_callable=AsyncMock, side_effect=lambda *a, **k: (_ for _ in ()).throw(err())), \
+         patch("app.api.routes.get_memory_hash", new_callable=AsyncMock, side_effect=lambda *a, **k: (_ for _ in ()).throw(err())), \
+         patch("app.api.routes.audit_agent_policy", side_effect=Exception("off")), \
+         patch("app.api.routes.audit_deal_conduct", side_effect=Exception("off")), \
+         patch("app.api.routes.AuditorAgent.audit", new_callable=AsyncMock, return_value=None), \
+         patch("app.agents.signing.sign_result", new_callable=AsyncMock, return_value="q"), \
+         patch("app.agents.buyer.BuyerAgent.evaluate_offer", new_callable=AsyncMock,
+               return_value={"action": "accept", "price": 800.0, "terms": {}, "reasoning": ""}), \
+         patch("app.agents.seller.SellerAgent.make_offer", new_callable=AsyncMock,
+               return_value={"action": "offer", "price": 800.0, "terms": {}, "reasoning": ""}), \
+         TestClient(app) as client:
+        body = client.post("/api/deals/run", json=_base_payload(buyer_budget=BUDGET, floor_price=FLOOR)).json()
+
+    assert body["agreed"] is True  # memory stays non-fatal
+    logs = [r.getMessage() for r in caplog.records
+            if r.name == "app.api.routes" and "memory" in r.getMessage()]
+    for stage in ("memory search failed", "memory hash failed",
+                  "memory store failed", "post-deal memory hash failed"):
+        assert any(stage in m for m in logs), stage
+    expected = "HTTP 503" if failure == "http" else "RuntimeError"
+    assert all(m.endswith(expected) for m in logs if "failed" in m), logs
+    _assert_clean(caplog.text, "logs", (MEMORY_SECRET, "error echo", "connection reset", "987.65"))

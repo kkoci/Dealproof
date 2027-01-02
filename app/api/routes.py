@@ -68,6 +68,17 @@ router = APIRouter(prefix="/api")
 logger = logging.getLogger(__name__)
 
 
+def _memory_failure(exc: Exception) -> str:
+    """
+    Log-safe description of a memory-service failure: "HTTP <status>" or the
+    exception type. Never the response body or message — the sidecar can echo
+    stored memories (deal outcomes) or request content back in its errors.
+    """
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    return type(exc).__name__
+
+
 def _format_memories(results: list[dict]) -> str:
     if not results:
         return ""
@@ -260,7 +271,7 @@ async def _negotiate_deal(deal_id: str, payload: DealCreate) -> DealResult:
         buyer_memory_context = _format_memories(buyer_memories)
         seller_memory_context = _format_memories(seller_memories)
     except Exception as exc:
-        logger.warning(f"Deal {deal_id}: memory search failed (non-fatal) — {exc}")
+        logger.warning(f"Deal {deal_id}: memory search failed (non-fatal) — {_memory_failure(exc)}")
 
     memory_hash = ""
     try:
@@ -268,7 +279,7 @@ async def _negotiate_deal(deal_id: str, payload: DealCreate) -> DealResult:
         seller_hash_data = await get_memory_hash("seller")
         memory_hash = f"{buyer_hash_data.get('hash', '')}:{seller_hash_data.get('hash', '')}"
     except Exception as exc:
-        logger.warning(f"Deal {deal_id}: memory hash failed (non-fatal) — {exc}")
+        logger.warning(f"Deal {deal_id}: memory hash failed (non-fatal) — {_memory_failure(exc)}")
 
     # Hash the memory context injected into each agent's prompt.
     # Proves which recalled memories shaped agent behaviour — not just that
@@ -355,14 +366,8 @@ async def _negotiate_deal(deal_id: str, payload: DealCreate) -> DealResult:
             ).hexdigest()
             await add_memories("buyer", outcome_messages, user_id=deal_id)
             await add_memories("seller", outcome_messages, user_id=deal_id)
-        except httpx.HTTPStatusError as exc:
-            body = exc.response.text[:300] if exc.response.text else "(empty body)"
-            logger.warning(
-                f"Deal {deal_id}: memory store failed (non-fatal) — "
-                f"HTTP {exc.response.status_code} from memory service: {body}"
-            )
         except Exception as exc:
-            logger.warning(f"Deal {deal_id}: memory store failed (non-fatal) — {exc}")
+            logger.warning(f"Deal {deal_id}: memory store failed (non-fatal) — {_memory_failure(exc)}")
 
         try:
             buyer_hash_post = await get_memory_hash("buyer")
@@ -374,7 +379,7 @@ async def _negotiate_deal(deal_id: str, payload: DealCreate) -> DealResult:
             if memory_hash_post == memory_hash:
                 memory_write_hash = None
         except Exception as exc:
-            logger.warning(f"Deal {deal_id}: post-deal memory hash failed (non-fatal) — {exc}")
+            logger.warning(f"Deal {deal_id}: post-deal memory hash failed (non-fatal) — {_memory_failure(exc)}")
 
         # ------------------------------------------------------------------ #
         # Step P — πCreds: audit agent policy + deal conduct (non-fatal)

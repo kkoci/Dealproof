@@ -165,8 +165,9 @@ class DealCreate(BaseModel):
         Equal values are allowed: the buyer can accept exactly the floor.
         """
         if self.buyer_budget < self.floor_price:
+            # Generic on purpose: the 422 must not contain either value.
             raise ValueError(
-                f"buyer_budget ({self.buyer_budget}) must be >= floor_price ({self.floor_price}). "
+                "buyer_budget must be >= floor_price. "
                 "A deal where the buyer cannot afford the seller's minimum will always fail."
             )
         return self
